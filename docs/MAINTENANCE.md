@@ -1,0 +1,65 @@
+# Обслуживание
+
+Для локальных команд ниже выбери сервер с помощью `export VPN_SERVER=my-vps`. Его настройки находятся в `private/my-vps/server.env`.
+
+## Обновления
+
+```bash
+# Система (security-обновления сами ставятся через unattended-upgrades)
+ssh root@<server> 'apt update && apt full-upgrade -y'
+
+# Панель и ядро xray
+ssh root@<server> 'x-ui update'
+```
+
+## Бэкапы
+
+```bash
+bin/backup.sh        # ./backups/<host>-<date>.tar.gz: БД панели, серты, конфиги
+```
+
+Восстановление: распаковать на сервере (заменой файлов) и `systemctl restart x-ui`.
+Полный бэкап есть и в самой панели (Настройки → Backup/Restore, `x-ui` меню).
+
+## Сертификат
+
+- Файлы: `/root/cert/<домен>/{fullchain,privkey}.pem`
+- Продление: автоматом через cron acme.sh (проверь `crontab -l`)
+- Форс: `x-ui` → меню 20 (SSL Certificate Management)
+- Истекает/истёк: `openssl x509 -enddate -noout -in /root/cert/<домен>/fullchain.pem`
+
+## Диагностика
+
+```bash
+./deploy.sh 99-checks                              # общее состояние стека
+ssh root@<server> 'x-ui status && x-ui log'        # панель
+ssh root@<server> 'journalctl -u x-ui -n 50'       # журналы
+ssh root@<server> 'fail2ban-client status sshd'    # брутфорс-баны
+ssh root@<server> 'fail2ban-client status 3x-ipl'  # баны IP Limit панели
+ssh root@<server> 'fail2ban-client set sshd unbanip <ip>'   # разбанить себя
+bin/wg.sh status                                   # WireGuard: состояние wg0 и его правила в ufw
+ssh root@<server> 'systemctl restart wg-quick@wg0'  # перезапустить туннель (конфиг не меняется)
+```
+
+## Частые операции
+
+- **Изменить цель Reality**: `REALITY_DEST=...` в `server.env`, затем в панели
+  пересоздать инбаунд (стадия 70 не трогает существующие — удали вручную или
+  поменяй remark).
+- **Сменить пароль панели**: обнови `server.env`, затем
+  `ssh root@<server> 'x-ui setting -username <u> -password <p>' && systemctl restart x-ui`.
+- **Порт панели**: обнови `server.env`, `x-ui setting -port <p>`, `systemctl restart x-ui`,
+  и не забудь `ufw allow <p>/tcp` (стадия 50 пересоздаёт правила).
+- **Включить 2FA панели**: Настройки → Security (рекомендую).
+- **Сменить порт, подсеть или DNS WireGuard**: поменяй `WG_*` в `server.env`, прогони стадии
+  75 и 50, затем `bin/wg.sh save` — конфиг клиента изменится, его нужно переимпортировать.
+- **После ручного `ufw reload` или перезапуска ufw** NAT-правило WireGuard удваивается
+  (безвредно): `./deploy.sh 50` убирает дубль.
+
+## Откат хардена SSH
+
+Если случайно потерял доступ: консоль хостера →
+
+```bash
+rm /etc/ssh/sshd_config.d/99-vpn-hardening.conf && systemctl reload ssh
+```

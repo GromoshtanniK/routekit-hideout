@@ -1,0 +1,12 @@
+# Секреты и локальное
+/private/
+/wireguard/
+server.env
+server.env.*
+!/server.env.example
+/backups/
+routing-rules-*.json
+*.log
+.DS_Store
+known_hosts*
+.idea/

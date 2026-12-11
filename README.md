@@ -21,7 +21,7 @@ BBR/фаервол/fail2ban — как в меню `x-ui`).
 | `50-firewall` | UFW: только SSH (rate-limit), 80 (ACME), 443/tcp, 443/udp, WireGuard (udp + форвардинг + NAT), панель, подписка |
 | `60-install-3xui` | официальный установщик (non-interactive), креды/порт/базовый путь, LE-сертификат, `setup-fail2ban` |
 | `70-inbounds` | через API панели: **VLESS+Reality** (443/TCP) и **Hysteria2** (443/UDP, LE-серт), первый клиент, TLS подписки |
-| `75-wireguard` | отдельный **WireGuard**-сервер (`wireguard-tools`, `wg-quick@wg0`, вне панели), клиент с полным трафиком; правила — в стадии 50 |
+| `75-wireguard` | отдельный **WireGuard**-сервер (`wireguard-tools`, `wg-quick@wg0`, вне панели), клиенты из `WG_CLIENTS` (по умолчанию один) с полным трафиком; правила — в стадии 50 |
 | `90-ssh-harden` | sshd: только ключи, root только по ключу, X11/агенты выкл (с проверкой связи после) |
 | `99-checks` | сводная диагностика: bbr, ipv6, порты, сервисы, серт, wireguard, ufw |
 

@@ -19,14 +19,22 @@ https://<домен>:2096/<subPath>/<subId>
 ## WireGuard
 
 Отдельный от панели сервер (стадия `75-wireguard`, `wg-quick@wg0`): UDP-порт
-`WG_PORT`, клиенты в подсети `WG_SUBNET` из `server.env`. Клиент `main` создан
-стадией, конфиг — весь трафик (`AllowedIPs = 0.0.0.0/0`), DNS `WG_CLIENT_DNS`.
+`WG_PORT`, клиенты в подсети `WG_SUBNET` из `server.env`. Список клиентов задаёт
+`WG_CLIENTS` (через пробел; по умолчанию один `FIRST_CLIENT_EMAIL`), первый
+клиент получает `<подсеть>.2`, второй `.3` и т.д. Конфиг — весь трафик
+(`AllowedIPs = 0.0.0.0/0`), DNS `WG_CLIENT_DNS`.
 
 ```bash
-VPN_SERVER=my-vps bin/wg.sh save    # private/my-vps/wireguard/main.conf для импорта
-VPN_SERVER=my-vps bin/wg.sh qr      # QR-код для телефона
-VPN_SERVER=my-vps bin/wg.sh status  # состояние wg0 на сервере
+VPN_SERVER=my-vps bin/wg.sh save             # private/my-vps/wireguard/main.conf для импорта
+VPN_SERVER=my-vps bin/wg.sh save netis32     # конфиг клиента netis32
+VPN_SERVER=my-vps bin/wg.sh qr               # QR-код для телефона
+VPN_SERVER=my-vps bin/wg.sh qr netis32       # QR-код клиента netis32
+VPN_SERVER=my-vps bin/wg.sh status           # состояние wg0 на сервере
 ```
+
+Добавить клиента: впиши его имя в `WG_CLIENTS` в `private/<сервер>/server.env`,
+прогони `VPN_SERVER=<сервер> ./deploy.sh 75-wireguard` и забери конфиг
+`bin/wg.sh save <имя>`. Существующие ключи и адреса клиентов не меняются.
 
 Конфиги содержат приватные ключи клиентов. Каталог `private/` игнорируется Git.
 IPv6 в туннель не заводится — на серверах он отключён (стадия 20).

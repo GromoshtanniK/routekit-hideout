@@ -24,6 +24,16 @@ case "$PEER" in
   ''|*..*|*[!a-zA-Z0-9@._-]*) fail "FIRST_CLIENT_EMAIL='$PEER': имя файла клиента с недопустимыми символами" ;;
 esac
 
+# Список клиентов: WG_CLIENTS (через пробел) перекрывает FIRST_CLIENT_EMAIL.
+# Адреса выдаются по порядку: первый клиент — .2, второй — .3 и т.д.
+PEERS=""
+for p in ${WG_CLIENTS:-$PEER}; do
+  case "$p" in ''|*..*|*[!a-zA-Z0-9@._-]*) fail "имя клиента '$p' с недопустимыми символами" ;; esac
+  case " $PEERS " in *" $p "*) ;; *) PEERS="$PEERS $p" ;; esac
+done
+PEERS="${PEERS# }"
+[ -n "$PEERS" ] || fail "список клиентов пуст (задай FIRST_CLIENT_EMAIL или WG_CLIENTS)"
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y wireguard-tools || fail "не установился wireguard-tools"
 
@@ -51,7 +61,8 @@ keygen() { # имя -> $WG_DIR/<имя>.key (600) и <имя>.key.pub; прив�
     wg pubkey < "$WG_DIR/$1.key" > "$WG_DIR/$1.key.pub"
   )
 }
-keygen server; keygen "client-${PEER}"
+keygen server
+for p in $PEERS; do keygen "client-$p"; done
 
 wg0_conf() {
   cat <<EOF
@@ -59,18 +70,24 @@ wg0_conf() {
 Address = ${WG_NET}.1/24
 ListenPort = ${WG_PORT}
 PrivateKey = $(cat "$WG_DIR/server.key")
+EOF
+  local i=2
+  for p in $PEERS; do
+    cat <<EOF
 
 [Peer]
-# ${PEER}
-PublicKey = $(cat "$WG_DIR/client-${PEER}.key.pub")
-AllowedIPs = ${WG_NET}.2/32
+# $p
+PublicKey = $(cat "$WG_DIR/client-$p.key.pub")
+AllowedIPs = ${WG_NET}.${i}/32
 EOF
+    i=$(( i + 1 ))
+  done
 }
-client_conf() {
+client_conf() { # имя адрес
   cat <<EOF
 [Interface]
-PrivateKey = $(cat "$WG_DIR/client-${PEER}.key")
-Address = ${WG_NET}.2/32
+PrivateKey = $(cat "$WG_DIR/client-$1.key")
+Address = $2/32
 DNS = ${WG_CLIENT_DNS}
 
 [Peer]
@@ -91,7 +108,11 @@ install_if_changed() { # путь режим
 
 CHANGED=0
 wg0_conf | install_if_changed "$WG_DIR/$WG_IF.conf" 600 && CHANGED=1
-client_conf | install_if_changed "$WG_DIR/clients/${PEER}.conf" 600 && CHANGED=1
+i=2
+for p in $PEERS; do
+  client_conf "$p" "${WG_NET}.${i}" | install_if_changed "$WG_DIR/clients/${p}.conf" 600 && CHANGED=1
+  i=$(( i + 1 ))
+done
 
 systemctl enable "$UNIT" > /dev/null 2>&1
 if [ "$CHANGED" = 1 ] || ! systemctl is-active --quiet "$UNIT"; then
@@ -105,7 +126,7 @@ fi
 ss -H -uln "sport = :${WG_PORT}" | grep -q . || fail "порт ${WG_PORT}/udp не слушается"
 ufw status | grep -qE "^${WG_PORT}/udp.*ALLOW" || warn "порт ${WG_PORT}/udp не открыт в ufw — прогони стадию 50"
 
-ok "${WG_IF}: ${WG_NET}.1:${WG_PORT}/udp, клиент '${PEER}' (${WG_NET}.2), весь трафик (0.0.0.0/0), DNS ${WG_CLIENT_DNS}"
+ok "${WG_IF}: ${WG_NET}.1:${WG_PORT}/udp, клиенты: $(for p in $PEERS; do printf '%s ' "$p"; done)(адреса с ${WG_NET}.2), весь трафик (0.0.0.0/0), DNS ${WG_CLIENT_DNS}"
 info "Конфиг клиента: /etc/wireguard/clients/${PEER}.conf на сервере; локально — bin/wg.sh (save | qr)"
 
 stage "WireGuard готов"

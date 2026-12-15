@@ -39,6 +39,11 @@ if [ -f /etc/wireguard/wg0.conf ]; then
 else
   line "wireguard:" "не установлен (стадия 75)"
 fi
+if [ -f /etc/routekit-awg/state.json ]; then
+  line "amneziawg unit:" "$(systemctl is-active routekit-awg || true)"
+  line "amneziawg udp:" "$(/usr/local/lib/routekit-awg/awg show awg0 listen-port || echo НЕ СЛУШАЕТ)"
+  line "amneziawg nat:" "$(iptables -t nat -S POSTROUTING | grep -cE -- '--comment "?vpn-awg"? ') MASQUERADE (нужно 1)"
+fi
 if ufw status 2>/dev/null | grep -qE '^80/tcp.*ALLOW'; then
   line "acme (tcp:80):" "открыт в ufw (слушает только при продлении серта)"
 else

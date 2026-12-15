@@ -3,10 +3,12 @@
 # (БД панели с клиентами, сертификаты, jail, sysctl-тюнинг.)
 . "$(dirname "$0")/lib-local.sh"
 
+umask 077
 mkdir -p "$ROOT/backups"
 OUT="$ROOT/backups/${SERVER_HOST}-$(date +%Y%m%d-%H%M%S).tar.gz"
 
-remote "tar czf - /etc/x-ui /root/cert /etc/fail2ban/jail.local \
+remote "set --; if test -d /etc/routekit-awg; then set -- /etc/routekit-awg; fi
+tar czf - \"\$@\" /etc/x-ui /root/cert /etc/fail2ban/jail.local \
   /etc/sysctl.d/99-disable-ipv6.conf /etc/sysctl.d/99-vpn-tuning.conf \
   /etc/ssh/sshd_config.d/99-vpn-hardening.conf /etc/wireguard \
   /etc/sysctl.d/99-vpn-wireguard.conf 2>/dev/null" > "$OUT"

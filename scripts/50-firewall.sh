@@ -83,3 +83,8 @@ WG_NAT_COUNT="$(iptables -t nat -S POSTROUTING | grep -cE -- "--comment \"?${WG_
 [ "$WG_NAT_COUNT" = 1 ] || warn "MASQUERADE WireGuard встречается ${WG_NAT_COUNT} раз (нужно 1) — смотри iptables -t nat -S"
 ufw status verbose | sed 's/^/    /'
 ok "ufw включён; SSH=${SSH_PORT}/tcp, 80/tcp, ${VLESS_PORT}/tcp, ${HY2_PORT}/udp, ${WG_PORT}/udp, панель=${PANEL_PORT}/tcp, sub=${SUB_PORT}/tcp"
+
+# Восстановить правила уже установленного AWG после ufw reset.
+if [ -f /etc/routekit-awg/state.json ] && [ -x /usr/local/lib/routekit-awg/awg-network.sh ]; then
+  /usr/local/lib/routekit-awg/awg-network.sh firewall
+fi

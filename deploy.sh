@@ -26,6 +26,7 @@ STAGES="
 60-install-3xui:Установка 3x-ui + сертификат
 70-inbounds:Инбаунды VLESS+Reality и Hysteria2, первый клиент
 75-wireguard:Отдельный WireGuard-сервер (wg-quick), клиент с полным трафиком
+76-amneziawg:AmneziaWG 3.1 (в all при AWG_ENABLED=1)
 90-ssh-harden:Харден SSH (только ключи)
 99-checks:Финальные проверки
 "
@@ -209,8 +210,11 @@ ensure_key_auth
 case "$CMD" in
   all)
     # Порядок важен: фаервол до установки (80/tcp для ACME), ssh-harden в конце.
-    ORDER="00-preflight 10-system-update 20-disable-ipv6 30-sysctl-tuning 40-fail2ban 50-firewall 60-install-3xui 70-inbounds 75-wireguard 90-ssh-harden 99-checks"
+    ORDER="00-preflight 10-system-update 20-disable-ipv6 30-sysctl-tuning 40-fail2ban 50-firewall 60-install-3xui 70-inbounds 75-wireguard 76-amneziawg 90-ssh-harden 99-checks"
     for s in $ORDER; do
+      if [ "$s" = "76-amneziawg" ] && [ "${AWG_ENABLED:-0}" != 1 ]; then
+        continue
+      fi
       # SSH_HARDEN=0 — стадия 90 не запускается совсем (проверка была после run_stage и не работала)
       if [ "$s" = "90-ssh-harden" ] && [ "${SSH_HARDEN:-1}" = "0" ]; then
         log "стадия 90-ssh-harden пропущена (SSH_HARDEN=0)"

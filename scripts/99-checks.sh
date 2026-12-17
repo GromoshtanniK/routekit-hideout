@@ -62,7 +62,7 @@ fi
 # Обычный HTTPS-запрос с SNI своего домена должен пройти через Reality.
 if [ -n "${DOMAIN:-}" ]; then
   . "$SELF_DIR/site.sh"
-  line "nginx (локальный TLS):" "$(site_check "$SITE_PORT" && echo OK || echo ОШИБКА)"
+  line "nginx (сокет Reality, TLS):" "$(site_check reality && echo OK || echo ОШИБКА)"
   line "nginx (сокет Hysteria2):" "$(site_check hy2 && echo OK || echo ОШИБКА)"
   line "страница через Reality (tcp):" "$(site_check "$VLESS_PORT" && echo OK || echo ОШИБКА)"
   line "перезагрузка сертификата nginx:" "$(systemctl is-active routekit-cert.path || true)"

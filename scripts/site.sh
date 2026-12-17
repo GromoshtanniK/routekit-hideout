@@ -1,15 +1,16 @@
 # Общие параметры для стадий 70 и 99. Оба транспорта ведут в один сервер nginx.
 SITE_ROOT=/var/www/routekit
-SITE_PORT=18443
-SITE_SOCKET=/run/routekit-hy2.sock
+SITE_CONF=/etc/nginx/conf.d/routekit.conf
+SITE_REALITY_SOCKET=/run/routekit-reality.sock
+SITE_HY2_SOCKET=/run/routekit-hy2.sock
 
 site_check() {
   local args=(--noproxy '*' -fsS --max-time 5)
-  if [ "$1" = hy2 ]; then
-    args+=(--unix-socket "$SITE_SOCKET" "http://${DOMAIN}/")
-  else
-    args+=(--tlsv1.3 --resolve "${DOMAIN}:$1:127.0.0.1" "https://${DOMAIN}:$1/")
-  fi
+  case "$1" in
+    reality) args+=(--unix-socket "$SITE_REALITY_SOCKET" --tlsv1.3 "https://${DOMAIN}/") ;;
+    hy2) args+=(--unix-socket "$SITE_HY2_SOCKET" "http://${DOMAIN}/") ;;
+    *) args+=(--tlsv1.3 --resolve "${DOMAIN}:$1:127.0.0.1" "https://${DOMAIN}:$1/") ;;
+  esac
   curl "${args[@]}" | cmp -s "$SELF_DIR/index.html" -
 }
 
@@ -38,23 +39,18 @@ site_listener() {
   if [[ "$1" =~ nginx/([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
     major="${BASH_REMATCH[1]}"; minor="${BASH_REMATCH[2]}"; patch="${BASH_REMATCH[3]}"
     if (( major > 1 || (major == 1 && (minor > 25 || (minor == 25 && patch >= 1))) )); then
-      printf 'listen 127.0.0.1:%s ssl;\n    http2 on;\n' "$SITE_PORT"
+      printf 'listen unix:%s ssl;\n    http2 on;\n' "$SITE_REALITY_SOCKET"
       return
     fi
   fi
-  printf 'listen 127.0.0.1:%s ssl http2;\n' "$SITE_PORT"
+  printf 'listen unix:%s ssl http2;\n' "$SITE_REALITY_SOCKET"
 }
 
 install_site() (
   # Не зависим от локали, переданной через SSH. Системные настройки не меняем.
   export LC_ALL=C LANG=C
-  local conf=/etc/nginx/conf.d/routekit.conf default=/etc/nginx/sites-enabled/default
+  local conf="$SITE_CONF" default=/etc/nginx/sites-enabled/default
   [[ "$DOMAIN" =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]] || fail "некорректный DOMAIN"
-  [ "$VLESS_PORT" != "$SITE_PORT" ] || fail "порт $SITE_PORT нужен локальному nginx"
-
-  if [ -n "$(ss -H -ltn "sport = :$SITE_PORT")" ] && [ ! -f "$conf" ]; then
-    fail "порт $SITE_PORT уже занят, проверь локальные службы"
-  fi
   if ! command -v nginx >/dev/null; then
     # nginx-common создаёт default с listen 80, если файла нет при установке.
     # Оставляем порт для standalone ACME, чужой конфиг не перезаписываем.
@@ -72,11 +68,18 @@ install_site() (
   local previous listener
   listener="$(site_listener "$(nginx -v 2>&1)")"
   previous="$(mktemp)"
-  if [ -f "$conf" ]; then cp -p "$conf" "$previous"; fi
+  if [ -f "$conf" ]; then
+    cp -p "$conf" "$previous"
+    # На время миграции сохраняем действующий адрес до ответа API панели.
+    if grep -Eq '^[[:space:]]*listen 127[.]0[.]0[.]1:18443 ssl( http2)?;' "$previous"; then
+      listener="${listener}
+    listen 127.0.0.1:18443 ssl; # routekit-migration"
+    fi
+  fi
   cat > "$conf" <<CONF
 server {
     ${listener}
-    listen unix:${SITE_SOCKET};
+    listen unix:${SITE_HY2_SOCKET};
     absolute_redirect off;
     # Xray может сам запросить gzip и распаковать ответ, изменив ETag и длину.
     gzip off;
@@ -117,7 +120,16 @@ UNIT
   systemctl daemon-reload
   site_quiet systemctl enable routekit-cert.path
   systemctl restart routekit-cert.path
-  wait_for_site "$SITE_PORT" || fail "локальный сайт или TLS не прошёл проверку, инбаунды не менялись"
-  wait_for_site hy2 || fail "nginx не отдаёт страницу через $SITE_SOCKET, инбаунды не менялись"
-  ok "nginx отдаёт страницу для $DOMAIN через TLS и сокет Hysteria2"
+  wait_for_site reality || fail "не прошла проверка TLS сайта через $SITE_REALITY_SOCKET, инбаунды не менялись"
+  wait_for_site hy2 || fail "nginx не отдаёт страницу через $SITE_HY2_SOCKET, инбаунды не менялись"
+  ok "nginx отдаёт страницу для $DOMAIN через оба Unix-сокета"
 )
+
+# Удаляем только временную строку из собственного конфига nginx.
+finish_site_migration() {
+  if grep -q ' # routekit-migration$' "$SITE_CONF"; then
+    sed -i '/ # routekit-migration$/d' "$SITE_CONF"
+    nginx -tq
+    systemctl reload nginx
+  fi
+}

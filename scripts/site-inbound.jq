@@ -7,7 +7,7 @@ elif .remark == "vless-reality" and .protocol == "vless"
   else . end
   | .streamSettings.realitySettings |= (
     if .privateKey == null then error("нет ключа Reality") else . end
-    | .dest = $dest | del(.target) | .xver = 0 | .serverNames = [$domain]
+    | .dest = $dest | .type = "unix" | del(.target) | .xver = 0 | .serverNames = [$domain]
     | if .settings.serverName? != null then .settings.serverName = $domain else . end
   )
 elif .remark == "hysteria2" and .protocol == "hysteria" and .port == $hy2

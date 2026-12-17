@@ -79,10 +79,15 @@ Unix-сокет с исходным заголовком Host. TLS для HTTP/3
 - Для существующего инбаунда стадия 70 читает `GET /panel/api/inbounds/get/<id>`,
   меняет настройки сайта и вызывает `POST /panel/api/inbounds/update/<id>` только при отличиях.
   Обрабатываются локальные инбаунды с именами `vless-reality` и `hysteria2`.
-- В `realitySettings` задаём `serverNames: [DOMAIN]`, `dest: "127.0.0.1:18443"`,
-  `xver: 0`. Публичный адрес домена на 443 в качестве цели привёл бы к циклу.
-  nginx принимает TLS с HTTP/2 только на loopback. Его конфиг находится в
-  `/etc/nginx/conf.d/routekit.conf`. Сертификат тот же, что у панели.
+- В `realitySettings` задаём `serverNames: [DOMAIN]`, `type: "unix"`,
+  `dest: "/run/routekit-reality.sock"` и `xver: 0`. Reality принимает путь к сокету,
+  а HTTP-прокси Hysteria2 принимает URL с префиксом `unix://`.
+  nginx завершает TLS от Reality и принимает обычный HTTP от Hysteria2 на отдельном
+  сокете. Оба слушателя описаны в `/etc/nginx/conf.d/routekit.conf`.
+- При переходе со старого конфига стадия 70 временно сохраняет прежний
+  слушатель `127.0.0.1:18443`. После проверки обоих сокетов и успешной настройки
+  Reality она удаляет временную строку и перечитывает конфиг nginx.
+  Если процесс прервался, повтори стадию 70.
 - Проверка после применения — HTTPS с проверкой сертификата и сравнением ответа
   с `scripts/index.html`. Для отдельной проверки Hysteria2 снаружи используй
   `curl --http3-only -fsS "https://$DOMAIN/" | cmp - scripts/index.html` с curl, поддерживающим HTTP/3.

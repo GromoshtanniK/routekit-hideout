@@ -54,7 +54,7 @@ VLESS_ID="$(existing vless-reality)"
 HY2_ID="$(existing hysteria2)"
 
 with_site() {
-  jq -ec --arg domain "$DOMAIN" --arg dest "127.0.0.1:$SITE_PORT" --arg upstream "unix://$SITE_SOCKET" \
+  jq -ec --arg domain "$DOMAIN" --arg dest "$SITE_REALITY_SOCKET" --arg upstream "unix://$SITE_HY2_SOCKET" \
     --argjson vless "$VLESS_PORT" --argjson hy2 "$HY2_PORT" -f "$SELF_DIR/site-inbound.jq"
 }
 
@@ -106,6 +106,8 @@ else
   VLESS_ID="$(echo "$RESP" | jq -r '.obj.id')"
   ok "vless-reality создан (id=$VLESS_ID, порт ${VLESS_PORT}/tcp)"
 fi
+
+finish_site_migration
 
 # ---------- Hysteria2 (UDP + TLS, транспорт hysteria v2) ----------
 if [ -n "$HY2_ID" ]; then

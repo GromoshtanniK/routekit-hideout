@@ -43,9 +43,13 @@ ssh root@<server> 'systemctl restart wg-quick@wg0'  # перезапустить
 
 ## Частые операции
 
-- **Изменить цель Reality**: `REALITY_DEST=...` в `server.env`, затем в панели
-  пересоздать инбаунд (стадия 70 не трогает существующие — удали вручную или
-  поменяй remark).
+- **Заменить страницу** — отредактируй `scripts/index.html` и запусти `./deploy.sh 70`.
+  Стадия копирует только этот файл в `/var/www/routekit`. Храни там только публичные данные.
+  Проверь сайт снаружи через `curl -fsS "https://$DOMAIN/" | cmp - scripts/index.html`
+  (подставь домен из профиля). Локальную проверку TLS и содержимого выполняет стадия 99.
+- **Проверить обновление сертификата** — после записи файлов acme.sh служба
+  `routekit-cert.path` запускает проверку и перечитывание настроек nginx.
+  Диагностика на сервере — `journalctl -u routekit-cert.service -n 20`.
 - **Сменить пароль панели**: обнови `server.env`, затем
   `ssh root@<server> 'x-ui setting -username <u> -password <p>' && systemctl restart x-ui`.
 - **Порт панели**: обнови `server.env`, `x-ui setting -port <p>`, `systemctl restart x-ui`,

@@ -59,6 +59,14 @@ if [ -n "$PANEL_PORT" ] && [ -n "${BASE_PATH:-}" ]; then
   line "панель (локально):" "${code:-нет ответа}"
 fi
 
+# Обычный HTTPS-запрос с SNI своего домена должен пройти через Reality.
+if [ -n "${DOMAIN:-}" ]; then
+  . "$SELF_DIR/site.sh"
+  line "nginx (локальный TLS):" "$(site_check "$SITE_PORT" && echo OK || echo ОШИБКА)"
+  line "страница через Reality (tcp):" "$(site_check "$VLESS_PORT" && echo OK || echo ОШИБКА)"
+  line "перезагрузка сертификата nginx:" "$(systemctl is-active routekit-cert.path || true)"
+fi
+
 # Сертификат
 if [ -n "${DOMAIN:-}" ] && [ -f "/root/cert/${DOMAIN}/fullchain.pem" ]; then
   EXP="$(openssl x509 -enddate -noout -in "/root/cert/${DOMAIN}/fullchain.pem" 2>/dev/null | cut -d= -f2)"

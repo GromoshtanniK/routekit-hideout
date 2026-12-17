@@ -24,7 +24,7 @@ STAGES="
 40-fail2ban:fail2ban (sshd)
 50-firewall:UFW-фаервол
 60-install-3xui:Установка 3x-ui + сертификат
-70-inbounds:Инбаунды VLESS+Reality и Hysteria2, первый клиент
+70-inbounds:Сайт на своём домене, VLESS+Reality, Hysteria2, первый клиент
 75-wireguard:Отдельный WireGuard-сервер (wg-quick), клиент с полным трафиком
 76-amneziawg:AmneziaWG 3.1 (в all при AWG_ENABLED=1)
 90-ssh-harden:Харден SSH (только ключи)

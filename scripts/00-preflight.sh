@@ -25,10 +25,12 @@ MEM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 ok "диск ${DISK_GB}G, память ${MEM_MB}M"
 
 # --- Сеть ---
-curl -fsS --max-time 10 -o /dev/null https://www.google.com || fail "нет исходящего HTTPS (нужен для установки)"
-ok "исходящий доступ в сеть есть"
-PUB_IP="$(curl -fsS -4 --max-time 10 https://api.ipify.org || true)"
-[ -n "$PUB_IP" ] && ok "публичный IPv4: $PUB_IP" || warn "не удалось определить публичный IPv4"
+# Проверяем тот же источник, откуда стадия 60 скачает установщик.
+if ! command -v x-ui >/dev/null; then
+  curl -4fsS --max-time 10 -o /dev/null https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh \
+    || fail "недоступен установщик 3x-ui по HTTPS"
+  ok "источник установщика доступен"
+fi
 
 # Текущая SSH-сессия по IPv6? Тогда отключать IPv6 нельзя, пока не переподключишься по v4
 if [ -n "${SSH_CONNECTION:-}" ]; then
@@ -71,18 +73,19 @@ if [ -n "$line_" ]; then
 fi
 ok "порты 80/443(+udp)/${PANEL_PORT:-панель}/${SUB_PORT:-2096}/${WG_PORT}(udp) проверены"
 
-# --- Домен (если задан) ---
-if [ -n "${DOMAIN:-}" ]; then
-  need_var ACME_EMAIL
-  resolved="$(getent ahostsv4 "$DOMAIN" | awk '{print $1; exit}')"
-  [ -n "$resolved" ] || fail "домен $DOMAIN не резолвится (жди DNS / проверь A-запись)"
-  if [ -n "$PUB_IP" ] && [ "$resolved" != "$PUB_IP" ]; then
-    fail "A-запись $DOMAIN -> $resolved, а IP сервера $PUB_IP. ACME не выпустит сертификат."
-  fi
-  ok "$DOMAIN -> $resolved"
+# --- Домен сайта, Reality и Hysteria2 ---
+need_var DOMAIN
+need_var SERVER_HOST
+need_var ACME_EMAIL
+resolved="$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}' || true)"
+[ -n "$resolved" ] || fail "нет A-записи для $DOMAIN"
+if [[ "$SERVER_HOST" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+  [ "$resolved" = "$SERVER_HOST" ] || fail "A-запись $DOMAIN не совпадает с SERVER_HOST"
 else
-  warn "DOMAIN не задан: без домена Hysteria2 с валидным сертификатом не поднимется (Reality работает и без него)"
+  # SSH может использовать локальный псевдоним, неизвестный DNS сервера.
+  warn "SERVER_HOST не IPv4, проверь соответствие A-записи серверу вручную"
 fi
+ok "$DOMAIN -> $resolved"
 
 # --- Время (критично для REALITY и ACME) ---
 timedatectl set-ntp true 2>/dev/null || true

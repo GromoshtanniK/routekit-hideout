@@ -10,8 +10,7 @@ need_var DOMAIN; need_var ACME_EMAIL          # hy2 без валидного с
 VLESS_PORT="${VLESS_PORT:-443}"
 HY2_PORT="${HY2_PORT:-443}"
 SUB_PORT="${SUB_PORT:-2096}"
-REALITY_DEST="${REALITY_DEST:-www.datadoghq.com:443}"
-SNI="${REALITY_DEST%%:*}"
+. "$SELF_DIR/site.sh"
 CERT="/root/cert/${DOMAIN}/fullchain.pem"
 KEYF="/root/cert/${DOMAIN}/privkey.pem"
 [ -f "$CERT" ] && [ -f "$KEYF" ] || fail "нет сертификата $CERT — сначала стадия 60"
@@ -23,7 +22,7 @@ if curl -sk -o /dev/null --max-time 3 "https://127.0.0.1:${PANEL_PORT}${BASE_PAT
   PANEL_SCHEME="https"
 fi
 BASE="${PANEL_SCHEME}://127.0.0.1:${PANEL_PORT}${BASE_PATH_NOSLASH}"
-JAR="$(mktemp)"; chmod 600 "$JAR"
+JAR="$(mktemp)"; chmod 600 "$JAR"; trap 'rm -f "$JAR"' EXIT
 
 # ---------- helpers API ----------
 api_login() {
@@ -37,51 +36,80 @@ api_login() {
   [ -n "$CSRF" ] && [ "$CSRF" != "null" ] || fail "не получили CSRF-токен"
 }
 api_get()  { curl -sk -b "$JAR" "$BASE$1"; }
-api_post() { curl -sk -b "$JAR" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -d "$2" "$BASE$1"; }
+api_post() { curl -sk -b "$JAR" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' --data-binary @- "$BASE$1" <<< "$2"; }
 must_ok()  { echo "$2" | jq -e '.success == true' > /dev/null || { fail "API $1: $2"; }; }
 
 api_login
 
-# ---------- существующие инбаунды (идемпотентность) ----------
-existing() { api_get '/panel/api/inbounds/list' | jq -r --arg r "$1" '.obj[]? | select(.remark==$r) | .id'; }
+# ---------- существующие инбаунды ----------
+INBOUNDS="$(api_get '/panel/api/inbounds/list')"
+must_ok 'inbounds/list' "$INBOUNDS"
+existing() {
+  jq -r --arg r "$1" '
+    [.obj[] | select(.remark==$r)] |
+    if length > 1 then error("несколько инбаундов " + $r) else .[0].id // empty end
+  ' <<< "$INBOUNDS"
+}
 VLESS_ID="$(existing vless-reality)"
 HY2_ID="$(existing hysteria2)"
 
-# ---------- ключи Reality ----------
-XRAY="$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -n1)"
-[ -n "$XRAY" ] || fail "не нашёлся бинарник xray в /usr/local/x-ui/bin/"
-KEYS_OUT="$("$XRAY" x25519)"
-# формат вывода xray: "PrivateKey: ..." и "Password (PublicKey): ..." (в старых версиях "Private key:")
-PRIV_KEY="$(printf '%s\n' "$KEYS_OUT" | awk -F': *' '/PrivateKey:/{print $2}')"
-PUB_KEY="$(printf '%s\n'  "$KEYS_OUT" | awk -F': *' '/PublicKey/{print $2}')"
-UUID="$("$XRAY" uuid)"
-SHORT_ID="$(openssl rand -hex 8)"
-[ -n "$PRIV_KEY" ] && [ -n "$PUB_KEY" ] || fail "не смогли сгенерировать x25519-ключи"
+with_site() {
+  jq -ec --arg domain "$DOMAIN" --arg dest "127.0.0.1:$SITE_PORT" --arg root "$SITE_ROOT" \
+    --argjson vless "$VLESS_PORT" --argjson hy2 "$HY2_PORT" -f "$SELF_DIR/site-inbound.jq"
+}
+
+# Сверяем полную конфигурацию, не пересоздаём клиентов и ключи.
+site_update() {
+  local id="$1" before after resp
+  before="$(api_get "/panel/api/inbounds/get/$id" | jq -ec 'select(.success) | .obj | del(.clientStats)')"
+  after="$(with_site <<< "$before")"
+  if [ "$before" != "$after" ]; then
+    resp="$(api_post "/panel/api/inbounds/update/$id" "$after")"
+    must_ok "inbounds/update/$id" "$resp"
+    ok "настройки сайта обновлены (id=$id)"
+  else
+    ok "сайт уже настроен (id=$id)"
+  fi
+}
+
+# Проверяем обе схемы до первого изменения в панели.
+for id in "$VLESS_ID" "$HY2_ID"; do
+  [ -n "$id" ] || continue
+  jq -e --argjson id "$id" '.obj[] | select(.id==$id)' <<< "$INBOUNDS" | with_site >/dev/null
+done
+install_site
 
 # ---------- VLESS + REALITY (TCP) ----------
 if [ -n "$VLESS_ID" ]; then
-  ok "инбаунд vless-reality уже существует (id=$VLESS_ID)"
+  site_update "$VLESS_ID"
 else
-  info "dest: ${REALITY_DEST}, sni: ${SNI}"
-  PAYLOAD="$(jq -n --arg dest "$REALITY_DEST" --arg sni "$SNI" --arg priv "$PRIV_KEY" \
+  XRAY="$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -n1)"
+  [ -n "$XRAY" ] || fail "не нашёлся бинарник xray в /usr/local/x-ui/bin/"
+  KEYS_OUT="$("$XRAY" x25519)"
+  # формат вывода xray: "PrivateKey: ..." и "Password (PublicKey): ..." (в старых версиях "Private key:")
+  PRIV_KEY="$(printf '%s\n' "$KEYS_OUT" | awk -F': *' '/PrivateKey:/{print $2}')"
+  PUB_KEY="$(printf '%s\n'  "$KEYS_OUT" | awk -F': *' '/PublicKey/{print $2}')"
+  SHORT_ID="$(openssl rand -hex 8)"
+  [ -n "$PRIV_KEY" ] && [ -n "$PUB_KEY" ] || fail "не смогли сгенерировать x25519-ключи"
+  PAYLOAD="$(jq -n --arg priv "$PRIV_KEY" \
     --arg pub "$PUB_KEY" --arg sid "$SHORT_ID" --argjson port "$VLESS_PORT" '
     {up:0, down:0, total:0, remark:"vless-reality", enable:true, expiryTime:0,
      listen:"", port:$port, protocol:"vless",
      settings:{clients:[], decryption:"none"},
      streamSettings:{network:"tcp", security:"reality",
-       realitySettings:{show:false, dest:$dest, xver:0, serverNames:[$sni],
+       realitySettings:{show:false,
          privateKey:$priv, shortIds:[$sid],
          settings:{publicKey:$pub, fingerprint:"chrome", spiderX:"/"}}},
-     sniffing:{enabled:true, destOverride:["http","tls","quic"]}}')"
+     sniffing:{enabled:true, destOverride:["http","tls","quic"]}}' | with_site)"
   RESP="$(api_post '/panel/api/inbounds/add' "$PAYLOAD")"
   must_ok 'inbounds/add (vless)' "$RESP"
   VLESS_ID="$(echo "$RESP" | jq -r '.obj.id')"
-  ok "vless-reality создан (id=$VLESS_ID, порт ${VLESS_PORT}/tcp, pbk=${PUB_KEY}, sid=${SHORT_ID})"
+  ok "vless-reality создан (id=$VLESS_ID, порт ${VLESS_PORT}/tcp)"
 fi
 
 # ---------- Hysteria2 (UDP + TLS, транспорт hysteria v2) ----------
 if [ -n "$HY2_ID" ]; then
-  ok "инбаунд hysteria2 уже существует (id=$HY2_ID)"
+  site_update "$HY2_ID"
 else
   HY2_PAYLOAD="$(jq -n --argjson port "$HY2_PORT" --arg cert "$CERT" --arg keyf "$KEYF" \
     --arg auth "$(openssl rand -base64 18 | tr -d '/+=')" '
@@ -89,10 +117,9 @@ else
      listen:"", port:$port, protocol:"hysteria",
      settings:{version:2},
      streamSettings:{network:"hysteria", security:"tls",
-       hysteriaSettings:{version:2, auth:$auth, udpIdleTimeout:60,
-         masquerade:{type:"proxy", url:"https://news.ycombinator.com/", rewriteHost:true}},
+       hysteriaSettings:{version:2, auth:$auth, udpIdleTimeout:60},
        tlsSettings:{certificates:[{certificateFile:$cert, keyFile:$keyf}]}},
-     sniffing:{enabled:false}}')"
+     sniffing:{enabled:false}}' | with_site)"
   RESP="$(api_post '/panel/api/inbounds/add' "$HY2_PAYLOAD")"
   must_ok 'inbounds/add (hysteria2)' "$RESP"
   HY2_ID="$(echo "$RESP" | jq -r '.obj.id')"
@@ -140,6 +167,10 @@ if [ "$SUB_CHANGED" = 1 ]; then
   systemctl restart x-ui && sleep 3 && api_login
 fi
 
+# Применение настроек Xray после запроса к панели может быть асинхронным.
+wait_for_site "$VLESS_PORT" || fail "страница через Reality не прошла проверку TLS или содержимого"
+ok "страница https://${DOMAIN}:${VLESS_PORT}/ доступна через Reality"
+
 # ---------- выдача ----------
 SUB_ID="$(api_get '/panel/api/clients/list' | jq -r --arg e "$FIRST_CLIENT_EMAIL" '.obj[]? | select(.email==$e) | .subId')"
 echo
@@ -159,5 +190,5 @@ if [ -n "$SUB_ID" ] && [ "$SUB_ID" != "null" ]; then
 else
   warn "subId не получен — ссылки смотри в панели (Inbounds -> клиенты)"
 fi
-info "Реальность:    dest=${REALITY_DEST} (pbk/sid — в линке выше, они авторитетны)"
+info "Reality SNI:   ${DOMAIN}"
 info "Новые клиенты: bin/client.sh add <имя>"

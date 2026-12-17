@@ -52,7 +52,7 @@ shadowsocks wireguard hysteria http mixed tunnel tun mtproto amneziawg tuic masq
     "security": "tls",
     "hysteriaSettings": {
       "version": 2, "auth": "<случайный серверный пароль>", "udpIdleTimeout": 60,
-      "masquerade": {"type": "file", "dir": "/var/www/routekit"}
+      "masquerade": {"type": "proxy", "url": "unix:///run/routekit-hy2.sock", "rewriteHost": false}
     },
     "tlsSettings": {"certificates": [{"certificateFile": "...", "keyFile": "..."}]}
   }
@@ -61,6 +61,13 @@ shadowsocks wireguard hysteria http mixed tunnel tun mtproto amneziawg tuic masq
 
 Без `network:"hysteria"` + `hysteriaSettings` ядро падает в цикл:
 `proxy/hysteria: not hysteria transport` (exit 23). Порт UDP ядро выбирает само по транспорту.
+
+Встроенный прокси Xray передаёт обычные HTTP/3-запросы в nginx через
+Unix-сокет с исходным заголовком Host. TLS для HTTP/3 завершается в Xray.
+Стадия 70 проверяет содержимое страницы через сокет до смены настроек панели.
+Режим `file` и прежний внешний URL заменяются при обновлении инбаунда.
+В этом виртуальном сервере nginx сжатие отключено, чтобы автоматическая
+распаковка в прокси оставляла одинаковыми ETag и Content-Length для обоих путей.
 
 ## VLESS + Reality
 

@@ -54,7 +54,7 @@ VLESS_ID="$(existing vless-reality)"
 HY2_ID="$(existing hysteria2)"
 
 with_site() {
-  jq -ec --arg domain "$DOMAIN" --arg dest "127.0.0.1:$SITE_PORT" --arg root "$SITE_ROOT" \
+  jq -ec --arg domain "$DOMAIN" --arg dest "127.0.0.1:$SITE_PORT" --arg upstream "unix://$SITE_SOCKET" \
     --argjson vless "$VLESS_PORT" --argjson hy2 "$HY2_PORT" -f "$SELF_DIR/site-inbound.jq"
 }
 
@@ -168,7 +168,12 @@ if [ "$SUB_CHANGED" = 1 ]; then
 fi
 
 # Применение настроек Xray после запроса к панели может быть асинхронным.
-wait_for_site "$VLESS_PORT" || fail "страница через Reality не прошла проверку TLS или содержимого"
+if ! wait_for_site "$VLESS_PORT"; then
+  if [ -z "$(ss -H -ltn "sport = :$VLESS_PORT")" ]; then
+    fail "TCP $VLESS_PORT никто не слушает. Проверь vless-reality в 3x-ui и журнал x-ui."
+  fi
+  fail "TCP $VLESS_PORT занят, но проверка HTTPS через 127.0.0.1 не прошла. Проверь адрес прослушивания, сертификат и содержимое страницы."
+fi
 ok "страница https://${DOMAIN}:${VLESS_PORT}/ доступна через Reality"
 
 # ---------- выдача ----------

@@ -109,7 +109,26 @@ grep -qx 'none 2053' installer
 grep -q 'listenIP 127.0.0.1' settings
 grep -q 'scripts/65-nginx.sh' trace
 db=x-ui/x-ui.db
-sqlite3 "$db" "insert into clients values('saved');"
+# Открытая панель держит последнюю транзакцию в WAL. В архиве нужен
+# автономный снимок, который macOS sqlite3 сможет проверить с -readonly.
+python3 - "$db" <<'PYTHON'
+import sqlite3, subprocess, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+db.execute("INSERT INTO clients VALUES ('saved')")
+db.commit()
+subprocess.run(["bash", "deploy.sh", "05"], check=True, stdout=subprocess.DEVNULL)
+assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+db.close()
+PYTHON
+tar xOzf private/test/backups/*.tar.gz x-ui.db > snapshot.db
+[ "$(sqlite3 -readonly snapshot.db 'PRAGMA journal_mode; PRAGMA integrity_check; SELECT id FROM clients;')" = $'delete\nok\nsaved' ]
+mv private/test/backups/*.tar.gz wal-backup.tar.gz
+# До 60 панель остановлена. У копии закрытой базы может не быть -wal и -shm.
+rm -f "$db-wal" "$db-shm"
+bash scripts/60-install-3xui.sh keep present >/dev/null
+[ "$(sqlite3 "$db" 'select id from clients')" = saved ]
+sqlite3 "$db" 'PRAGMA journal_mode=DELETE;' >/dev/null
 echo 'key' >x-ui/node_token_key.json
 (cd x-ui && sha256sum node_token_key.json > SHA256SUMS && tar czf ../partial.tar.gz SHA256SUMS x-ui.db node_token_key.json)
 for flag in '' '--fresh'; do
@@ -118,7 +137,7 @@ done
 rm partial.tar.gz
 touch truncate
 if bash deploy.sh all --fresh >/dev/null 2>&1; then exit 1; fi
-[ "$(wc -l < installer)" -eq 1 ]
+[ "$(wc -l < installer)" -eq 2 ]
 [ "$(sqlite3 "$db" 'select id from clients')" = saved ]
 rm truncate
 bash deploy.sh all >/dev/null
@@ -151,5 +170,5 @@ rm x-ui/node_token_key.json
 echo 'broken' >"$db"
 if bash deploy.sh all --fresh >/dev/null 2>&1; then exit 1; fi
 [ "$(cat "$db")" = broken ]
-[ "$(wc -l < installer)" -eq 5 ]
+[ "$(wc -l < installer)" -eq 6 ]
 echo 'Чистая установка, сохранение, откат, --fresh и повреждённая БД — OK'

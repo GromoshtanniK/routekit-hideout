@@ -17,7 +17,12 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 sqlite3 -readonly "$dir/x-ui.db" '.timeout 10000' '.backup x-ui.db'
-[ "$(sqlite3 -readonly x-ui.db 'PRAGMA integrity_check;')" = ok ] || fail "повреждена база панели"
+# .backup включает зафиксированные транзакции из WAL, но сохраняет его режим.
+# Переводим только временный снимок в однофайловый формат до расчёта хеша.
+journal="$(sqlite3 -bail x-ui.db 'PRAGMA journal_mode=DELETE;')" || fail "не удалось открыть снимок SQLite"
+[ "$journal" = delete ] || fail "не удалось отключить WAL на снимке"
+check="$(sqlite3 -readonly x-ui.db 'PRAGMA integrity_check;')" || fail "не удалось проверить снимок SQLite"
+[ "$check" = ok ] || fail "снимок SQLite не прошёл проверку целостности"
 sqlite3 -bail -readonly x-ui.db 'SELECT key, value FROM settings LIMIT 0;
   SELECT id FROM users LIMIT 0;
   SELECT id FROM inbounds LIMIT 0;

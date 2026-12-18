@@ -199,7 +199,7 @@ backup_panel() (
   fi
   # Разрешаем только известные файлы и сверяем весь список хешей.
   cd "$tmp"
-  local files=(x-ui.db) contents
+  local files=(x-ui.db) contents check
   contents="$(tar tzf panel.tar.gz)" || die 'Некорректный архив панели'
   case "$contents" in
     $'SHA256SUMS\nx-ui.db') ;;
@@ -210,7 +210,8 @@ backup_panel() (
     tar xOzf panel.tar.gz "$file" > "$file" && [ -s "$file" ] || die "Не удалось извлечь $file"
   done
   shasum -a 256 "${files[@]}" | cmp -s - SHA256SUMS || die 'Контрольные суммы снимка не совпали'
-  [ "$(sqlite3 -readonly x-ui.db 'PRAGMA integrity_check;')" = ok ] || die 'Копия SQLite повреждена'
+  check="$(sqlite3 -readonly x-ui.db 'PRAGMA integrity_check;')" || die 'Не удалось прочитать локальный снимок SQLite'
+  [ "$check" = ok ] || die 'Локальный снимок SQLite не прошёл проверку целостности'
   mv "$tmp/panel.tar.gz" "$tmp.tar.gz" || die "Не удалось сохранить снимок"
   log "Снимок панели: $tmp.tar.gz" >&2
   echo present

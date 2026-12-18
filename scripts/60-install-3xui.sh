@@ -84,7 +84,10 @@ systemctl stop x-ui
 [ -s "$CERT" ] && [ -s "$KEYF" ] || fail "нет сертификата $DOMAIN, проверь ACME и порт 80"
 if [ "$snapshot" = present ] && [ "$mode" = keep ]; then
   clear_panel
-  (umask 077; sqlite3 -readonly "$old/x-ui.db" ".backup '$dir/x-ui.db'")
+  # SQLite может понадобиться создать -wal и -shm в каталоге копии.
+  # Не используем immutable, чтобы не потерять последние записи из WAL.
+  [ -s "$old/x-ui.db" ] || fail "нет сохранённой базы для восстановления"
+  (umask 077; sqlite3 -bail "$old/x-ui.db" ".backup '$dir/x-ui.db'")
   if [ -f "$old/node_token_key.json" ]; then cp -p "$old/node_token_key.json" "$dir/"; fi
   "$binary" migrate
   ok "база панели восстановлена"

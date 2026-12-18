@@ -1,4 +1,4 @@
-# Общие параметры для стадий 70 и 99. Оба транспорта ведут в один сервер nginx.
+# Общие параметры для стадий 65, 70 и 99. Оба транспорта ведут в один сервер nginx.
 SITE_ROOT=/var/www/routekit
 SITE_CONF=/etc/nginx/conf.d/routekit.conf
 SITE_REALITY_SOCKET=/run/routekit-reality.sock
@@ -46,37 +46,10 @@ site_listener() {
   printf 'listen unix:%s ssl http2;\n' "$SITE_REALITY_SOCKET"
 }
 
-install_site() (
-  # Не зависим от локали, переданной через SSH. Системные настройки не меняем.
-  export LC_ALL=C LANG=C
-  local conf="$SITE_CONF" default=/etc/nginx/sites-enabled/default
-  [[ "$DOMAIN" =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]] || fail "некорректный DOMAIN"
-  if ! command -v nginx >/dev/null; then
-    # nginx-common создаёт default с listen 80, если файла нет при установке.
-    # Оставляем порт для standalone ACME, чужой конфиг не перезаписываем.
-    mkdir -p /etc/nginx/sites-enabled
-    if [ ! -e "$default" ] && [ ! -L "$default" ]; then
-      echo '# Порт 80 зарезервирован для ACME.' > "$default"
-    fi
-    info "установка nginx..."
-    apt-get update -qq
-    site_quiet env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx
-  fi
-  install -d -m 755 "$SITE_ROOT"
-  install -m 644 "$SELF_DIR/index.html" "$SITE_ROOT/index.html"
-  # В случае ошибки nginx -t сохраняем рабочую конфигурацию на диске.
-  local previous listener
+render_site() {
+  local listener
   listener="$(site_listener "$(nginx -v 2>&1)")"
-  previous="$(mktemp)"
-  if [ -f "$conf" ]; then
-    cp -p "$conf" "$previous"
-    # На время миграции сохраняем действующий адрес до ответа API панели.
-    if grep -Eq '^[[:space:]]*listen 127[.]0[.]0[.]1:18443 ssl( http2)?;' "$previous"; then
-      listener="${listener}
-    listen 127.0.0.1:18443 ssl; # routekit-migration"
-    fi
-  fi
-  cat > "$conf" <<CONF
+  cat <<CONF
 server {
     ${listener}
     listen unix:${SITE_HY2_SOCKET};
@@ -93,43 +66,4 @@ server {
     index index.html;
 }
 CONF
-  if ! nginx -tq; then
-    if [ -s "$previous" ]; then cp -p "$previous" "$conf"; else rm -f "$conf"; fi
-    rm -f "$previous"
-    fail "nginx отклонил конфигурацию сайта"
-  fi
-  rm -f "$previous"
-  site_quiet systemctl enable --now nginx
-  systemctl reload nginx
-
-  # acme.sh обновляет файлы для x-ui. Перечитываем их и в nginx.
-  cat > /etc/systemd/system/routekit-cert.path <<UNIT
-[Path]
-PathChanged=$CERT
-PathChanged=$KEYF
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-  cat > /etc/systemd/system/routekit-cert.service <<'UNIT'
-[Service]
-Type=oneshot
-ExecStart=/usr/sbin/nginx -t
-ExecStart=/bin/systemctl reload nginx
-UNIT
-  systemctl daemon-reload
-  site_quiet systemctl enable routekit-cert.path
-  systemctl restart routekit-cert.path
-  wait_for_site reality || fail "не прошла проверка TLS сайта через $SITE_REALITY_SOCKET, инбаунды не менялись"
-  wait_for_site hy2 || fail "nginx не отдаёт страницу через $SITE_HY2_SOCKET, инбаунды не менялись"
-  ok "nginx отдаёт страницу для $DOMAIN через оба Unix-сокета"
-)
-
-# Удаляем только временную строку из собственного конфига nginx.
-finish_site_migration() {
-  if grep -q ' # routekit-migration$' "$SITE_CONF"; then
-    sed -i '/ # routekit-migration$/d' "$SITE_CONF"
-    nginx -tq
-    systemctl reload nginx
-  fi
 }

@@ -5,39 +5,13 @@
 
 stage "Инбаунды и первый клиент"
 
-need_var PANEL_PORT; need_var PANEL_USER; need_var PANEL_PASS; need_var BASE_PATH
-need_var DOMAIN; need_var ACME_EMAIL          # hy2 без валидного сертификата не поднимаем
+. "$SELF_DIR/panel-api.sh"
 VLESS_PORT="${VLESS_PORT:-443}"
 HY2_PORT="${HY2_PORT:-443}"
 SUB_PORT="${SUB_PORT:-2096}"
 . "$SELF_DIR/site.sh"
-CERT="/root/cert/${DOMAIN}/fullchain.pem"
-KEYF="/root/cert/${DOMAIN}/privkey.pem"
-[ -f "$CERT" ] && [ -f "$KEYF" ] || fail "нет сертификата $CERT — сначала стадия 60"
-
-# Схема панели: https, если установщику был задан домен (SSL включается автоматически)
-BASE_PATH_NOSLASH="${BASE_PATH%/}"
-PANEL_SCHEME="http"
-if curl -sk -o /dev/null --max-time 3 "https://127.0.0.1:${PANEL_PORT}${BASE_PATH_NOSLASH}/"; then
-  PANEL_SCHEME="https"
-fi
-BASE="${PANEL_SCHEME}://127.0.0.1:${PANEL_PORT}${BASE_PATH_NOSLASH}"
-JAR="$(mktemp)"; chmod 600 "$JAR"; trap 'rm -f "$JAR"' EXIT
-
-# ---------- helpers API ----------
-api_login() {
-  local resp
-  # v3.11: CSRF-токен нужен уже на логин — берём заранее (эндпоинт ставит сессионную куку)
-  CSRF="$(curl -sk -c "$JAR" "$BASE/csrf-token" | jq -r '.obj')"
-  resp="$(curl -sk -b "$JAR" -c "$JAR" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' \
-    -d "{\"username\":\"${PANEL_USER}\",\"password\":\"${PANEL_PASS}\"}" "$BASE/login")"
-  echo "$resp" | jq -e '.success == true' > /dev/null || fail "логин в панель не удался: $resp"
-  CSRF="$(curl -sk -b "$JAR" -c "$JAR" "$BASE/csrf-token" | jq -r '.obj')"
-  [ -n "$CSRF" ] && [ "$CSRF" != "null" ] || fail "не получили CSRF-токен"
-}
-api_get()  { curl -sk -b "$JAR" "$BASE$1"; }
-api_post() { curl -sk -b "$JAR" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' --data-binary @- "$BASE$1" <<< "$2"; }
-must_ok()  { echo "$2" | jq -e '.success == true' > /dev/null || { fail "API $1: $2"; }; }
+[ -f "$CERT" ] && [ -f "$KEYF" ] || fail "сначала стадия 60"
+wait_for_site reality && wait_for_site hy2 || fail "сначала стадия 65"
 
 api_login
 
@@ -77,7 +51,6 @@ for id in "$VLESS_ID" "$HY2_ID"; do
   [ -n "$id" ] || continue
   jq -e --argjson id "$id" '.obj[] | select(.id==$id)' <<< "$INBOUNDS" | with_site >/dev/null
 done
-install_site
 
 # ---------- VLESS + REALITY (TCP) ----------
 if [ -n "$VLESS_ID" ]; then
@@ -106,8 +79,6 @@ else
   VLESS_ID="$(echo "$RESP" | jq -r '.obj.id')"
   ok "vless-reality создан (id=$VLESS_ID, порт ${VLESS_PORT}/tcp)"
 fi
-
-finish_site_migration
 
 # ---------- Hysteria2 (UDP + TLS, транспорт hysteria v2) ----------
 if [ -n "$HY2_ID" ]; then
@@ -182,7 +153,7 @@ ok "страница https://${DOMAIN}:${VLESS_PORT}/ доступна чере�
 SUB_ID="$(api_get '/panel/api/clients/list' | jq -r --arg e "$FIRST_CLIENT_EMAIL" '.obj[]? | select(.email==$e) | .subId')"
 echo
 stage "Готово. Подключение клиентов"
-info "Панель:        ${PANEL_SCHEME}://${DOMAIN}:${PANEL_PORT}${BASE_PATH}"
+info "Панель:        ${PANEL_URL}/"
 if [ -n "$SUB_ID" ] && [ "$SUB_ID" != "null" ]; then
   SUB_PATH="$(sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='subPath';" 2>/dev/null)"
   SUB_PATH="${SUB_PATH%/}"

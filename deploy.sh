@@ -4,7 +4,7 @@
 #
 #   ./deploy.sh setup <имя>        — создать профиль в private/<имя>/
 #   VPN_SERVER=<имя> ./deploy.sh <стадия>  — запустить одну стадию
-#   VPN_SERVER=<имя> ./deploy.sh all      — полный прогон по порядку
+#   VPN_SERVER=<имя> ./deploy.sh all [--fresh] — полная установка, --fresh сбрасывает БД панели
 #   ./deploy.sh list               — список стадий
 #
 # Если сервер пускает только по паролю — первый же заход спросит пароль,
@@ -18,13 +18,15 @@ ROOT_DIR="$PWD"
 
 STAGES="
 00-preflight:Проверка сервера (OS, arch, порты, DNS)
+05-panel-backup:Проверенный снимок панели в профиле
 10-system-update:Обновление системы + unattended-upgrades
 20-disable-ipv6:Отключение IPv6
 30-sysctl-tuning:BBR + тюнинг сети
 40-fail2ban:fail2ban (sshd)
 50-firewall:UFW-фаервол
 60-install-3xui:Установка 3x-ui + сертификат
-70-inbounds:Сайт на своём домене, VLESS+Reality, Hysteria2, первый клиент
+65-nginx:Сайт и HTTPS-прокси панели без баннеров
+70-inbounds:VLESS+Reality, Hysteria2, первый клиент
 75-wireguard:Отдельный WireGuard-сервер (wg-quick), клиент с полным трафиком
 76-amneziawg:AmneziaWG 3.1 (в all при AWG_ENABLED=1)
 90-ssh-harden:Харден SSH (только ключи)
@@ -180,11 +182,40 @@ sync_repo() {
   $SSH_CMD "$SSH_DEST" "chmod -R go-rwx $REMOTE_DIR"
 }
 
+# В stdout стадии 05 только архив либо явный ответ об отсутствии базы.
+backup_panel() (
+  set -e
+  umask 077
+  local dir="$PROFILE_DIR/backups" tmp
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  tmp="$(mktemp -d "$dir/$(date +%Y%m%d-%H%M%S).XXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+  $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/05-panel-backup.sh" > "$tmp/panel.tar.gz" || die "Не удалось получить снимок панели"
+  if printf 'empty\n' | cmp -s - "$tmp/panel.tar.gz"; then
+    echo empty
+    exit 0
+  fi
+  tar xzf "$tmp/panel.tar.gz" -C "$tmp" || die 'Некорректный архив панели'
+  (cd "$tmp" && shasum -a 256 -c SHA256SUMS >/dev/null) || die 'Контрольная сумма снимка не совпала'
+  [ -s "$tmp/x-ui.db" ] || die 'В снимке нет базы панели'
+  mv "$tmp/panel.tar.gz" "$tmp.tar.gz" || die "Не удалось сохранить снимок"
+  log "Снимок панели: $tmp.tar.gz" >&2
+  echo present
+)
+
 run_stage() {
   local script="$1"; shift
   local name="${script%%-*}"
   log "=== стадия ${name}: $(echo "$STAGES" | awk -F: -v n="${script%.sh}" '$1==n{print $2}') ==="
-  $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/${script}"
+  case "$name" in
+    05) snapshot="$(backup_panel)" ;;
+    60)
+      if [ -z "$snapshot" ]; then snapshot="$(backup_panel)"; fi
+      $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/$script $mode $snapshot"
+      ;;
+    *) $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/$script" ;;
+  esac
 }
 
 check_reboot_needed() {
@@ -201,16 +232,22 @@ CMD="$1"
 
 case "$CMD" in
   setup) [ "$#" -le 2 ] || die 'Использование: ./deploy.sh setup <имя>'; cmd_setup "${2:-}"; exit 0 ;;
-  list)  usage; exit 0 ;;
+  list) [ "$#" = 1 ] || die 'list не принимает аргументы'; usage; exit 0 ;;
+  all) [ "$#" = 1 ] || { [ "$#" = 2 ] && [ "$2" = --fresh ]; } || die 'Использование: ./deploy.sh all [--fresh]' ;;
+  [0-9]*) [ "$#" = 1 ] && [[ "$CMD" =~ ^[0-9][0-9](-[a-z0-9-]+)?$ ]] || die 'Укажи одну стадию без флагов' ;;
+  *) die "нет такой команды: $CMD" ;;
 esac
 
 load_env
+mode=keep
+snapshot=''
+if [ "${2:-}" = --fresh ]; then mode=fresh; warn 'После бэкапа база панели будет сброшена'; fi
 ensure_key_auth
 
 case "$CMD" in
   all)
     # Порядок важен: фаервол до установки (80/tcp для ACME), ssh-harden в конце.
-    ORDER="00-preflight 10-system-update 20-disable-ipv6 30-sysctl-tuning 40-fail2ban 50-firewall 60-install-3xui 70-inbounds 75-wireguard 76-amneziawg 90-ssh-harden 99-checks"
+    ORDER="00-preflight 05-panel-backup 10-system-update 20-disable-ipv6 30-sysctl-tuning 40-fail2ban 50-firewall 60-install-3xui 65-nginx 70-inbounds 75-wireguard 76-amneziawg 90-ssh-harden 99-checks"
     for s in $ORDER; do
       if [ "$s" = "76-amneziawg" ] && [ "${AWG_ENABLED:-0}" != 1 ]; then
         continue

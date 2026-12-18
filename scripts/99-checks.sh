@@ -50,14 +50,19 @@ else
   line "acme (tcp:80):" "НЕ ОТКРЫТ в ufw — продление сертификата сломается!"
 fi
 
-# Панель отвечает? (https если панели включен SSL, иначе http)
-if [ -n "$PANEL_PORT" ] && [ -n "${BASE_PATH:-}" ]; then
-  code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://127.0.0.1:${PANEL_PORT}${BASE_PATH%/}/" || true)"
-  if [ "$code" = "000" ]; then
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${PANEL_PORT}${BASE_PATH%/}/" || true)"
-  fi
-  line "панель (локально):" "${code:-нет ответа}"
-fi
+# Прямой вход доступен только на loopback. Публичный проверяем с SNI.
+. "$SELF_DIR/panel.sh"
+. "$SELF_DIR/nginx.sh"
+panel_config
+panel_status=0
+check_panel() {
+  local label="$1"; shift
+  if "$@"; then line "$label" OK; else line "$label" ОШИБКА; panel_status=1; fi
+}
+check_panel "3x-ui только на localhost:" panel_local_only
+check_panel "API напрямую:" panel_ready "$BASE"
+check_panel "панель через nginx:" panel_ready "$PANEL_URL"
+check_panel "спонсоры отключены:" check_sponsors
 
 # Обычный HTTPS-запрос с SNI своего домена должен пройти через Reality.
 if [ -n "${DOMAIN:-}" ]; then
@@ -79,4 +84,5 @@ fi
 echo
 ufw status verbose | sed 's/^/    /'
 
+[ "$panel_status" = 0 ] || fail "панель не прошла проверки"
 stage "Диагностика завершена — всё зелёное? Тогда сервер готов."

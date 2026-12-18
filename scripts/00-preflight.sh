@@ -3,6 +3,9 @@
 . "$(dirname "$0")/lib.sh"
 
 stage "Preflight"
+. "$SELF_DIR/panel.sh"
+. "$SELF_DIR/nginx.sh"
+panel_config
 
 [ "$(id -u)" -eq 0 ] || fail "запускать нужно от root (деплой и так заходит root'ом)"
 
@@ -26,11 +29,9 @@ ok "диск ${DISK_GB}G, память ${MEM_MB}M"
 
 # --- Сеть ---
 # Проверяем тот же источник, откуда стадия 60 скачает установщик.
-if ! command -v x-ui >/dev/null; then
-  curl -4fsS --max-time 10 -o /dev/null https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh \
+curl -4fsS --max-time 10 -o /dev/null https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh \
     || fail "недоступен установщик 3x-ui по HTTPS"
-  ok "источник установщика доступен"
-fi
+ok "источник установщика доступен"
 
 # Текущая SSH-сессия по IPv6? Тогда отключать IPv6 нельзя, пока не переподключишься по v4
 if [ -n "${SSH_CONNECTION:-}" ]; then
@@ -39,11 +40,14 @@ if [ -n "${SSH_CONNECTION:-}" ]; then
 fi
 
 # --- Занятость портов, которые займём (свои x-ui/xray не считаем конфликтом) ---
-for p in 80 443 "${PANEL_PORT:-}" "${SUB_PORT:-2096}"; do
+for p in 80 "${VLESS_PORT:-443}" "$PANEL_PORT" "$PANEL_BACKEND_PORT" "${SUB_PORT:-2096}"; do
   [ -z "$p" ] && continue
   line_="$(ss -H -tlnp "sport = :$p" || true)"
   if [ -n "$line_" ]; then
-    if echo "$line_" | grep -qE '"(x-ui|xray)'; then
+    if [ "$p" = "$PANEL_PORT" ] && [[ "$line_" == *'"nginx"'* ]] &&
+       grep -qF "listen $PANEL_PORT ssl;" "$PANEL_CONF" 2>/dev/null; then
+      info "порт панели $p обслуживает nginx RouteKit"
+    elif [[ "$line_" == *'"x-ui"'* ]] || { [ "$p" = "${VLESS_PORT:-443}" ] && [[ "$line_" == *'"xray'* ]]; }; then
       info "порт $p слушает наша же панель/ядро — ок"
     else
       echo "$line_"

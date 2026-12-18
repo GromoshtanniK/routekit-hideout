@@ -1,81 +1,104 @@
 #!/usr/bin/env bash
-# Стадия 60: установка 3x-ui официальным скриптом (non-interactive),
-# приведение настроек панели к server.env, SSL-сертификат домена, fail2ban-интеграция панели.
 . "$(dirname "$0")/lib.sh"
-
+. "$SELF_DIR/panel.sh"
 stage "Установка 3x-ui"
-
-need_var PANEL_PORT
+panel_config
 need_var PANEL_USER
 need_var PANEL_PASS
-need_var BASE_PATH
+need_var ACME_EMAIL
 
-# --- Non-interactive установка официальным скриптом (пропуск, если уже стоит) ---
-if command -v x-ui > /dev/null 2>&1; then
-  info "3x-ui уже установлен — переустановку пропускаю"
+mode="${1:-}"
+snapshot="${2:-}"
+dir=/etc/x-ui
+old="$dir.routekit-old"
+binary=/usr/local/x-ui/x-ui
+guard=/run/systemd/system/x-ui.service.d/routekit-install.conf
+case "$mode" in keep|fresh) ;; *) fail "запусти через deploy.sh 60 или all" ;; esac
+[ ! -e "$old" ] || fail "незавершённая установка: проверь $old"
+if [ -e "$dir/x-ui.db" ]; then
+  [ "$snapshot" = present ] && [ -s "$dir/x-ui.db" ] || fail "нет подтверждения бэкапа"
 else
-  export XUI_NONINTERACTIVE=1
-  export XUI_USERNAME="$PANEL_USER"
-  export XUI_PASSWORD="$PANEL_PASS"
-  export XUI_PANEL_PORT="$PANEL_PORT"
-  export XUI_WEB_BASE_PATH="$BASE_PATH"
-  export XUI_ENABLE_FAIL2BAN=true
-  if [ -n "${DOMAIN:-}" ]; then
-    need_var ACME_EMAIL
-    export XUI_SSL_MODE=domain
-    export XUI_DOMAIN="$DOMAIN"
-    export XUI_ACME_EMAIL="$ACME_EMAIL"
-    export XUI_ACME_HTTP_PORT=80
-  else
-    export XUI_SSL_MODE=none
-  fi
-
-  info "запуск официального установщика 3x-ui..."
-  bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh) < /dev/null
-  command -v x-ui > /dev/null || fail "установщик отработал, но x-ui не найден — смотри вывод выше"
+  [ "$snapshot" = empty ] || fail "после бэкапа пропала база панели"
 fi
-ok "3x-ui установлен"
 
-# Секреты от установщика (если писал) прячем от мира
-[ -f /etc/x-ui/install-result.env ] && chmod 600 /etc/x-ui/install-result.env
+# Сначала скачиваем установщик. При действующем сертификате не вызываем ACME.
+installer="$(mktemp)"
+trap 'rm -f "$installer"' EXIT
+curl -fsSL --retry 3 https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh >"$installer"
+[ -s "$installer" ] && bash -n "$installer" || fail "не удалось получить установщик"
+ssl=domain
+if [ -s "$KEYF" ] && [ -s "$CERT" ] && openssl x509 -in "$CERT" -noout -checkend 0 >/dev/null &&
+   openssl verify -verify_hostname "$DOMAIN" -untrusted "$CERT" "$CERT" >/dev/null 2>&1; then
+  ssl=none
+fi
 
-# --- Приводим настройки к server.env (env-переменные поддерживаются не всеми версиями) ---
-x-ui setting -username "$PANEL_USER" -password "$PANEL_PASS" -port "$PANEL_PORT" -webBasePath "$BASE_PATH" > /dev/null
-systemctl restart x-ui
+# Только файлы панели, сторонние файлы в /etc/x-ui не трогаем.
+state=(x-ui.db x-ui.db-wal x-ui.db-shm x-ui.db-journal node_token_key.json install-result.env)
+clear_panel() {
+  local f
+  for f in "${state[@]}"; do rm -f "$dir/$f"; done
+}
 
-# --- Ждём, пока панель поднимется (https если панели включен SSL, иначе http) ---
-BASE_URL="http://127.0.0.1:${PANEL_PORT}${BASE_PATH}"
-code="000"
-for i in $(seq 1 30); do
-  if curl -sk -o /dev/null --max-time 3 "https://127.0.0.1:${PANEL_PORT}${BASE_PATH}"; then
-    BASE_URL="https://127.0.0.1:${PANEL_PORT}${BASE_PATH}"
-    code="200"
-    break
+allow_start() {
+  rm -f "$guard"
+  systemctl daemon-reload
+}
+
+rollback() {
+  local status=$?
+  trap - EXIT
+  rm -f "$installer"
+  systemctl stop x-ui || { [ ! -x "$binary" ] || fail "останови x-ui и проверь $old"; }
+  clear_panel
+  allow_start
+  if [ "$snapshot" = present ]; then
+    cp -p "$old"/* "$dir/"
+    systemctl restart x-ui || warn "проверь сервис x-ui"
   fi
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$BASE_URL" || true)"
-  if [ "$code" != "000" ]; then break; fi
-  sleep 1
+  rm -rf "$old"
+  exit "$status"
+}
+
+install -d -m 700 "$dir"
+mkdir -m 700 "$old"
+if [ -x "$binary" ] || [ "$snapshot" = present ]; then systemctl stop x-ui; fi
+# После остановки сохраняем последние записи, включая WAL. Оригиналы
+# остаются в $old до успешной проверки новой панели.
+for f in "${state[@]}"; do
+  if [ -e "$dir/$f" ]; then cp -p "$dir/$f" "$old/"; fi
 done
-[ "$code" != "000" ] || fail "панель не отвечает на $BASE_URL (journalctl -u x-ui -n 50)"
-ok "панель отвечает локально (HTTP $code): $BASE_URL"
-
-# --- Сертификат домена (для Hysteria2 и подписки) ---
-CERT_DIR="/root/cert/${DOMAIN}"
-if [ -n "${DOMAIN:-}" ]; then
-  if [ -f "$CERT_DIR/fullchain.pem" ] && [ -f "$CERT_DIR/privkey.pem" ]; then
-    EXP="$(openssl x509 -enddate -noout -in "$CERT_DIR/fullchain.pem" | cut -d= -f2)"
-    ok "сертификат $DOMAIN на месте (истекает: $EXP)"
-    crontab -l 2>/dev/null | grep -q acme || warn "в crontab не видно задания acme.sh — проверь автопродление (x-ui -> меню 20)"
-  else
-    fail "сертификат в $CERT_DIR не найден. Проверь: A-запись $DOMAIN, открыт ли 80/tcp (ufw), запускали ли с XUI_SSL_MODE=domain. Можно выпустить руками: x-ui -> меню 20 -> Get SSL (Domain)"
-  fi
+trap rollback EXIT
+# Установщик вызывает restart до настройки listenIP. Пока существует
+# этот drop-in, systemd пропускает запуск даже на чистой установке.
+mkdir -p "$(dirname "$guard")"
+printf '[Unit]\nConditionPathExists=!%s\n' "$guard" >"$guard"
+systemctl daemon-reload
+clear_panel
+XUI_NONINTERACTIVE=1 XUI_USERNAME="$PANEL_USER" XUI_PASSWORD="$PANEL_PASS" \
+XUI_PANEL_PORT="$PANEL_BACKEND_PORT" XUI_WEB_BASE_PATH="$BASE_PATH" \
+XUI_ENABLE_FAIL2BAN=true XUI_SSL_MODE="$ssl" XUI_DOMAIN="$DOMAIN" \
+XUI_ACME_EMAIL="$ACME_EMAIL" XUI_ACME_HTTP_PORT=80 \
+  bash "$installer" </dev/null >/dev/null
+systemctl stop x-ui
+[ -x "$binary" ] && [ -s "$dir/x-ui.db" ] || fail "не удалось установить 3x-ui"
+[ -s "$CERT" ] && [ -s "$KEYF" ] || fail "нет сертификата $DOMAIN, проверь ACME и порт 80"
+if [ "$snapshot" = present ] && [ "$mode" = keep ]; then
+  clear_panel
+  (umask 077; sqlite3 -readonly "$old/x-ui.db" ".backup '$dir/x-ui.db'")
+  if [ -f "$old/node_token_key.json" ]; then cp -p "$old/node_token_key.json" "$dir/"; fi
+  "$binary" migrate
+  ok "база панели восстановлена"
 fi
-
-# --- fail2ban-интеграция панели (jail 3x-ipl для IP Limit) ---
-if x-ui setup-fail2ban > /dev/null 2>&1; then
-  ok "панельный fail2ban (IP Limit, jail 3x-ipl) настроен"
-else
-  warn "x-ui setup-fail2ban не отработал — потом включи IP Limit через меню x-ui (пункт IP Limit)"
-fi
-
+chmod 600 "$dir/x-ui.db"
+result="$("$binary" setting -username "$PANEL_USER" -password "$PANEL_PASS" \
+  -port "$PANEL_BACKEND_PORT" -listenIP 127.0.0.1 -webBasePath "$BASE_PATH")"
+[[ "$result" == *'Username and password updated successfully'* ]] || fail "не удалось применить учётные данные"
+"$binary" cert -webCert "$CERT" -webCertKey "$KEYF" >/dev/null
+allow_start
+systemctl restart x-ui
+wait_panel "$BASE" && panel_local_only || fail "проверь локальный HTTPS 3x-ui и journalctl -u x-ui"
+trap - EXIT
+rm -f "$installer"
+rm -rf "$old"
+if ! x-ui setup-fail2ban >/dev/null 2>&1; then warn "проверь jail 3x-ipl"; fi
 stage "3x-ui готов"

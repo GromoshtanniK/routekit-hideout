@@ -176,7 +176,8 @@ sync_repo() {
   # на чистой Ubuntu rsync нет — ставим при первом заходе
   $SSH_CMD "$SSH_DEST" "command -v rsync >/dev/null || (apt-get update -qq && apt-get install -y -qq rsync)"
   $SSH_CMD "$SSH_DEST" "mkdir -p $REMOTE_DIR"
-  rsync -a -e "ssh ${SSH_OPTS}" "$ROOT_DIR/scripts/" "$SSH_DEST:$REMOTE_DIR/scripts/"
+  # Активный API переключаем только после проверки нового порта в стадии 60.
+  rsync -a --exclude=/api.sh -e "ssh ${SSH_OPTS}" "$ROOT_DIR/scripts/" "$SSH_DEST:$REMOTE_DIR/scripts/"
   rsync -a -e "ssh ${SSH_OPTS}" "$PROFILE_ENV" "$SSH_DEST:$REMOTE_DIR/server.env"
   # права: только root (macOS rsync не умеет --chmod, поэтому отдельно)
   $SSH_CMD "$SSH_DEST" "chmod -R go-rwx $REMOTE_DIR"
@@ -196,9 +197,20 @@ backup_panel() (
     echo empty
     exit 0
   fi
-  tar xzf "$tmp/panel.tar.gz" -C "$tmp" || die 'Некорректный архив панели'
-  (cd "$tmp" && shasum -a 256 -c SHA256SUMS >/dev/null) || die 'Контрольная сумма снимка не совпала'
-  [ -s "$tmp/x-ui.db" ] || die 'В снимке нет базы панели'
+  # Разрешаем только известные файлы и сверяем весь список хешей.
+  cd "$tmp"
+  local files=(x-ui.db) contents
+  contents="$(tar tzf panel.tar.gz)" || die 'Некорректный архив панели'
+  case "$contents" in
+    $'SHA256SUMS\nx-ui.db') ;;
+    $'SHA256SUMS\nx-ui.db\nnode_token_key.json') files+=(node_token_key.json) ;;
+    *) die 'Неожиданный состав снимка панели' ;;
+  esac
+  for file in SHA256SUMS "${files[@]}"; do
+    tar xOzf panel.tar.gz "$file" > "$file" && [ -s "$file" ] || die "Не удалось извлечь $file"
+  done
+  shasum -a 256 "${files[@]}" | cmp -s - SHA256SUMS || die 'Контрольные суммы снимка не совпали'
+  [ "$(sqlite3 -readonly x-ui.db 'PRAGMA integrity_check;')" = ok ] || die 'Копия SQLite повреждена'
   mv "$tmp/panel.tar.gz" "$tmp.tar.gz" || die "Не удалось сохранить снимок"
   log "Снимок панели: $tmp.tar.gz" >&2
   echo present
@@ -213,6 +225,7 @@ run_stage() {
     60)
       if [ -z "$snapshot" ]; then snapshot="$(backup_panel)"; fi
       $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/$script $mode $snapshot"
+      rsync -a -e "ssh ${SSH_OPTS}" "$ROOT_DIR/scripts/api.sh" "$SSH_DEST:$REMOTE_DIR/scripts/api.sh"
       ;;
     *) $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/$script" ;;
   esac
@@ -234,7 +247,14 @@ case "$CMD" in
   setup) [ "$#" -le 2 ] || die 'Использование: ./deploy.sh setup <имя>'; cmd_setup "${2:-}"; exit 0 ;;
   list) [ "$#" = 1 ] || die 'list не принимает аргументы'; usage; exit 0 ;;
   all) [ "$#" = 1 ] || { [ "$#" = 2 ] && [ "$2" = --fresh ]; } || die 'Использование: ./deploy.sh all [--fresh]' ;;
-  [0-9]*) [ "$#" = 1 ] && [[ "$CMD" =~ ^[0-9][0-9](-[a-z0-9-]+)?$ ]] || die 'Укажи одну стадию без флагов' ;;
+  [0-9][0-9]*)
+    [ "$#" = 1 ] || die 'Укажи одну стадию без флагов'
+    SCRIPT=''
+    while IFS=: read -r stage _; do
+      if [ "$CMD" = "$stage" ] || [ "$CMD" = "${stage%%-*}" ]; then SCRIPT="$stage.sh"; break; fi
+    done <<< "$STAGES"
+    [ -n "$SCRIPT" ] && [ -f "scripts/$SCRIPT" ] || die "нет такой стадии: $CMD (см. ./deploy.sh list)"
+    ;;
   *) die "нет такой команды: $CMD" ;;
 esac
 
@@ -273,12 +293,8 @@ case "$CMD" in
     log "Готово. Панель: https://${DOMAIN:-$SERVER_HOST}:${PANEL_PORT}${BASE_PATH}"
     log "Клиенты: bin/client.sh list (с тем же профилем)"
     ;;
-  0*|1*|2*|3*|4*|5*|6*|7*|8*|9*)
-    SCRIPT="$(ls scripts/${CMD}.sh 2>/dev/null | head -1 || true)"
-    [ -n "$SCRIPT" ] || SCRIPT="$(ls scripts/${CMD}*.sh 2>/dev/null | head -1 || true)"
-    [ -n "$SCRIPT" ] || die "нет такой стадии: $CMD (см. ./deploy.sh list)"
+  *)
     sync_repo
-    run_stage "$(basename "$SCRIPT")"
+    run_stage "$SCRIPT"
     ;;
-  *) usage; exit 1 ;;
 esac

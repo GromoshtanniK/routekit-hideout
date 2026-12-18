@@ -18,9 +18,13 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 sqlite3 -readonly "$dir/x-ui.db" '.timeout 10000' '.backup x-ui.db'
 [ "$(sqlite3 -readonly x-ui.db 'PRAGMA integrity_check;')" = ok ] || fail "повреждена база панели"
-sqlite3 -readonly x-ui.db 'SELECT key FROM settings LIMIT 0;'
+sqlite3 -bail -readonly x-ui.db 'SELECT key, value FROM settings LIMIT 0;
+  SELECT id FROM users LIMIT 0;
+  SELECT id FROM inbounds LIMIT 0;
+  SELECT id FROM clients LIMIT 0;' || fail "неполная база 3x-ui"
 files=(x-ui.db)
-if [ -f "$dir/node_token_key.json" ]; then
+if [ -e "$dir/node_token_key.json" ]; then
+  [ -s "$dir/node_token_key.json" ] || fail "пустой ключ токенов нод"
   cp "$dir/node_token_key.json" .
   files+=(node_token_key.json)
 fi

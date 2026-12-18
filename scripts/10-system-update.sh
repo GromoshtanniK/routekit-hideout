@@ -3,7 +3,8 @@
 . "$(dirname "$0")/lib.sh"
 
 stage "Обновление системы"
-export DEBIAN_FRONTEND=noninteractive
+# SSH может передать LANG=en_US.UTF-8 ещё до установки локали.
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C
 
 apt-get update -y
 apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
@@ -11,7 +12,21 @@ apt-get -y autoremove --purge
 
 # Автоматические обновления безопасности
 apt-get -y install unattended-upgrades curl wget jq ufw fail2ban nftables \
-  sqlite3 openssl ca-certificates rsync chrony || fail "не установились базовые пакеты"
+  sqlite3 openssl ca-certificates rsync chrony locales || fail "не установились базовые пакеты"
+
+# Добавляем локаль для следующих SSH-сессий, сохраняя системный язык.
+has_en_us_utf8() {
+  locale -a | grep -Eix 'en_US\.utf-?8' >/dev/null
+}
+if ! has_en_us_utf8; then
+  if ! grep -Eq '^[[:space:]]*en_US\.UTF-8[[:space:]]+UTF-8([[:space:]]|$)' /etc/locale.gen; then
+    printf '\nen_US.UTF-8 UTF-8\n' >> /etc/locale.gen
+  fi
+  locale-gen --keep-existing
+  has_en_us_utf8 || fail "после locale-gen локаль en_US.UTF-8 недоступна"
+fi
+ok "локаль en_US.UTF-8 доступна"
+
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";

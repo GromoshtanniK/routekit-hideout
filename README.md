@@ -15,7 +15,7 @@ BBR/фаервол/fail2ban — как в меню `x-ui`).
 |---|---|
 | `00-preflight` | Ubuntu ≥ 20.04, arch, диск, порты 80/443 свободны, A-запись домена → IP сервера |
 | `05-panel-backup` | Снимок существующей SQLite и ключа токенов в локальный профиль |
-| `10-system-update` | `apt full-upgrade`, unattended-upgrades, chrony, базовые пакеты, перезагрузка при необходимости |
+| `10-system-update` | `apt full-upgrade`, unattended-upgrades, chrony, базовые пакеты, локаль `en_US.UTF-8` без смены системного языка, перезагрузка при необходимости |
 | `20-disable-ipv6` | sysctl-ом полностью + `Acquire::ForceIPv4` для apt |
 | `30-sysctl-tuning` | **BBR + fq**, буферы до 32M (под QUIC), fastopen, swappiness |
 | `40-fail2ban` | jail `sshd` (systemd-backend, баны через nftables) |

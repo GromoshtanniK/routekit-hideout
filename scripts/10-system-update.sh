@@ -39,5 +39,5 @@ timedatectl set-ntp true 2>/dev/null || true
 ok "система обновлена, unattended-upgrades + chrony включены"
 
 if [ -e /run/reboot-required ]; then
-  warn "требуется перезагрузка (/run/reboot-required) — deploy.sh остановит прогон"
+  warn "Ubuntu требует перезагрузки (/run/reboot-required)"
 fi

@@ -19,7 +19,7 @@ ROOT_DIR="$PWD"
 STAGES="
 00-preflight:Проверка сервера (OS, arch, порты, DNS)
 05-panel-backup:Проверенный снимок панели в профиле
-10-system-update:Обновление системы + unattended-upgrades
+10-system-update:Обновление системы, при необходимости перезагрузка и ожидание SSH
 20-disable-ipv6:Отключение IPv6
 30-sysctl-tuning:BBR + тюнинг сети
 40-fail2ban:fail2ban (sshd)
@@ -126,10 +126,11 @@ load_env() {
   SSH_CMD="ssh ${SSH_OPTS}"
 }
 
-verify_key_auth() {
-  ssh -p "${SSH_PORT:-22}" -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+ssh_with_key() {
+  ssh -n -p "${SSH_PORT:-22}" -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
     -o ControlMaster=no -o ControlPath=none -o BatchMode=yes \
-    -o PreferredAuthentications=publickey "$SSH_DEST" true
+    -o PreferredAuthentications=publickey "$SSH_DEST" "$@"
 }
 
 remove_bootstrap_password() (
@@ -151,7 +152,7 @@ remove_bootstrap_password() (
 )
 
 ensure_key_auth() {
-  if ! verify_key_auth 2>/dev/null; then
+  if ! ssh_with_key true 2>/dev/null; then
     local copy_cmd=(ssh-copy-id)
     SSH_PUBKEY="${SSH_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
     SSH_PUBKEY="${SSH_PUBKEY/#\~/$HOME}"
@@ -164,7 +165,7 @@ ensure_key_auth() {
     SSHPASS="${SSH_PASS:-}" "${copy_cmd[@]}" -i "$SSH_PUBKEY" -p "${SSH_PORT:-22}" \
       -o StrictHostKeyChecking=accept-new -o ControlMaster=no -o ControlPath=none \
       "$SSH_DEST" || die "ssh-copy-id не смог установить ключ — проверь пароль и доступность $SSH_DEST"
-    verify_key_auth || die 'не удалось подтвердить вход по ключу на новом SSH-соединении'
+    ssh_with_key true || die 'не удалось подтвердить вход по ключу на новом SSH-соединении'
     log 'готово: вход по ключу подтверждён'
   fi
   remove_bootstrap_password || die "не удалось удалить пароль бутстрапа из $PROFILE_ENV"
@@ -223,6 +224,10 @@ run_stage() {
   log "=== стадия ${name}: $(echo "$STAGES" | awk -F: -v n="${script%.sh}" '$1==n{print $2}') ==="
   case "$name" in
     05) snapshot="$(backup_panel)" ;;
+    10)
+      $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/$script"
+      reboot_if_required
+      ;;
     60)
       if [ -z "$snapshot" ]; then snapshot="$(backup_panel)"; fi
       $SSH_CMD "$SSH_DEST" "cd $REMOTE_DIR && bash scripts/$script $mode $snapshot"
@@ -232,12 +237,42 @@ run_stage() {
   esac
 }
 
-check_reboot_needed() {
-  if $SSH_CMD "$SSH_DEST" "test -e /run/reboot-required"; then
-    warn "Система просит перезагрузку (ядро/сервисы обновлены)."
-    warn "Перезагрузи сервер и повтори команду с тем же профилем — стадии идемпотентны."
-    exit 2
-  fi
+reboot_if_required() {
+  local before after status attempt deadline
+  local uuid='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+  $SSH_CMD "$SSH_DEST" 'test -e /run/reboot-required' || {
+    status=$?
+    if [ "$status" = 1 ]; then return 0; fi
+    die "не удалось проверить /run/reboot-required (SSH $status)"
+  }
+  before="$($SSH_CMD "$SSH_DEST" 'cat /proc/sys/kernel/random/boot_id')" || die 'не удалось прочитать boot_id'
+  [[ "$before" =~ $uuid ]] || die 'некорректный boot_id, перезагрузка отменена'
+
+  log "Ubuntu требует перезагрузки. Перезагружаю сервер и жду SSH до 5 минут."
+  # Старый ControlMaster не должен принять соединения следующей стадии.
+  $SSH_CMD -O stop "$SSH_DEST" 2>/dev/null || true
+  ssh_with_key 'systemctl --no-block reboot' || {
+    status=$?
+    [ "$status" = 255 ] || die "systemctl reboot завершился с кодом $status"
+    warn 'SSH отключился во время перезагрузки. Проверяю смену boot_id.'
+  }
+
+  # SSH может ответить до остановки старой системы или во время старта новой.
+  # Интервал учитывает ограничение частоты подключений ufw limit.
+  deadline=$((SECONDS + 300))
+  for attempt in {1..30}; do
+    sleep 10
+    if after="$(ssh_with_key 'case "$(systemctl is-system-running)" in
+      running|degraded) cat /proc/sys/kernel/random/boot_id ;;
+      *) exit 1 ;;
+    esac' 2>/dev/null)" && [[ "$after" =~ $uuid && "$after" != "$before" ]]; then
+      log 'Сервер перезагрузился, вход по SSH-ключу работает.'
+      return 0
+    fi
+    if (( SECONDS >= deadline )); then break; fi
+    if (( attempt % 3 == 0 )); then log 'Жду новой загрузки сервера и доступа по SSH…'; fi
+  done
+  die 'Не удалось подтвердить перезагрузку за 5 минут. Проверь сервер в консоли хостера и доступ по SSH.'
 }
 
 # ---------- main ----------
@@ -281,11 +316,10 @@ case "$CMD" in
       sync_repo
       run_stage "${s}.sh"
       case "$s" in
-        10-system-update) check_reboot_needed ;;
         90-ssh-harden)
           # Свежее соединение мимо ControlMaster и без пароля: доказывает, что ключ работает
           log "проверка: свежее SSH-соединение без пароля..."
-          verify_key_auth \
+          ssh_with_key true \
             || die "вход по ключу отвалился после хардена! Консоль хостера: rm /etc/ssh/sshd_config.d/99-vpn-hardening.conf && systemctl reload ssh"
           log "SSH по ключу жив."
           ;;

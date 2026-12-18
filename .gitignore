@@ -10,3 +10,6 @@ routing-rules-*.json
 .DS_Store
 known_hosts*
 .idea/
+
+# Локальные планы и черновики
+/docs/superpowers/

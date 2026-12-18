@@ -11,6 +11,8 @@ need_var() { [ -n "${!1}" ]; }
 DOMAIN=clock.test
 PANEL_PORT=31234
 BASE_PATH=/abc123/
+SUB_PORT=31235
+SUB_PATH=/subscription/
 if (PANEL_BACKEND_PORT=31234; panel_config) 2>/dev/null; then exit 1; fi
 if (BASE_PATH='/bad;/'; panel_config) 2>/dev/null; then exit 1; fi
 panel_config

@@ -20,6 +20,11 @@ ARCH="$(uname -m)"
 case "$ARCH" in x86_64|aarch64) ok "arch $ARCH" ;; *) fail "arch $ARCH не поддерживается установщиком 3x-ui" ;; esac
 
 # --- Ресурсы ---
+[ -c /dev/net/tun ] || fail "для AmneziaWG нужен /dev/net/tun (стадия 76)"
+AWG_PORT="${AWG_PORT:-51821}"
+case "$AWG_PORT" in
+  "${WG_PORT:-51820}"|"${HY2_PORT:-443}") fail "выбери отдельный UDP-порт AWG_PORT для AmneziaWG" ;;
+esac
 DISK_GB=$(df -BG / | awk 'NR==2{gsub("G","",$4); print $4}')
 MEM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 [ "$DISK_GB" -ge 2 ]  || fail "свободно всего ${DISK_GB}G на / (нужно >= 2G)"
@@ -40,7 +45,7 @@ if [ -n "${SSH_CONNECTION:-}" ]; then
 fi
 
 # --- Занятость портов, которые займём (свои x-ui/xray не считаем конфликтом) ---
-for p in 80 "${VLESS_PORT:-443}" "$PANEL_PORT" "$PANEL_BACKEND_PORT" "${SUB_PORT:-2096}"; do
+for p in 80 "${VLESS_PORT:-443}" "$PANEL_PORT" "$PANEL_BACKEND_PORT" "${SUB_PORT}"; do
   [ -z "$p" ] && continue
   line_="$(ss -H -tlnp "sport = :$p" || true)"
   if [ -n "$line_" ]; then
@@ -75,12 +80,11 @@ if [ -n "$line_" ]; then
     fail "UDP-порт $WG_PORT уже занят (нужен для WireGuard — смени WG_PORT в server.env)"
   fi
 fi
-ok "порты 80/443(+udp)/${PANEL_PORT:-панель}/${SUB_PORT:-2096}/${WG_PORT}(udp) проверены"
+ok "порты 80/443(+udp)/${PANEL_PORT:-панель}/${SUB_PORT}/${WG_PORT}(udp) проверены"
 
 # --- Домен сайта, Reality и Hysteria2 ---
 need_var DOMAIN
 need_var SERVER_HOST
-need_var ACME_EMAIL
 resolved="$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}' || true)"
 [ -n "$resolved" ] || fail "нет A-записи для $DOMAIN"
 if [[ "$SERVER_HOST" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then

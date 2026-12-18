@@ -3,7 +3,9 @@
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/bin/lib-profile.sh"
 select_profile "$ROOT" || exit 1
-[ -f "$PROFILE_ENV" ] || { echo "нет $PROFILE_ENV — сначала ./deploy.sh setup $PROFILE_NAME" >&2; exit 1; }
+[ -f "$PROFILE_ENV" ] || { echo "нет $PROFILE_ENV — сначала bin/generate-config.sh $PROFILE_NAME" >&2; exit 1; }
+unset SERVER_HOST DOMAIN PANEL_PORT PANEL_USER PANEL_PASS BASE_PATH SUB_PORT SUB_PATH
+unset FIRST_CLIENT_NAME WG_CLIENTS AWG_CLIENTS
 # Парсер с поддержкой инлайн-комментариев (plain source не подходит)
 while IFS= read -r line || [ -n "$line" ]; do
   line="${line%%#*}"
@@ -20,10 +22,3 @@ SSH_PORT="${SSH_PORT:-22}"
 SSH_DEST="${SSH_USER}@${SERVER_HOST}"
 
 remote() { ssh -p "$SSH_PORT" -o ControlMaster=auto -o ControlPath="${HOME}/.ssh/cm-vpn-%r@%h-%p" -o ControlPersist=10m "$SSH_DEST" "$@"; }
-
-# Имя клиента: только безопасные символы (уходит в remote-команду как аргумент)
-check_name() {
-  case "$1" in
-    ''|*[!a-zA-Z0-9@._-]*) echo "недопустимое имя: '$1' (разрешены a-z A-Z 0-9 @ . _ -)" >&2; exit 1 ;;
-  esac
-}

@@ -22,13 +22,11 @@ load_env_file() {
   done < "$ENV_FILE"
   return 0
 }
+unset SERVER_HOST DOMAIN PANEL_PORT PANEL_USER PANEL_PASS BASE_PATH SUB_PORT SUB_PATH
+unset FIRST_CLIENT_NAME WG_CLIENTS AWG_CLIENTS
 load_env_file
 
-# Дефолты: чтобы в server.env можно было держать только SERVER_HOST и DOMAIN
-if [ -n "${DOMAIN:-}" ] && [ -z "${ACME_EMAIL:-}" ]; then
-  ACME_EMAIL="admin@${DOMAIN}"
-fi
-FIRST_CLIENT_EMAIL="${FIRST_CLIENT_EMAIL:-main}"
+FIRST_CLIENT_NAME="${FIRST_CLIENT_NAME:-main}"
 
 stage() { printf '\n\033[1;36m=== %s ===\033[0m\n' "$*"; }
 info()  { printf '    %s\n' "$*"; }

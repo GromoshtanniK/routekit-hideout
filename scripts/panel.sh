@@ -1,19 +1,27 @@
 # Общие параметры панели. Подключать после lib.sh.
 PANEL_BACKEND_PORT="${PANEL_BACKEND_PORT:-2053}"
-panel_config() {
-  need_var DOMAIN
+panel_ports() {
   need_var PANEL_PORT
-  need_var BASE_PATH
-  [[ "$DOMAIN" =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]] || fail "некорректный DOMAIN"
-  [[ "$BASE_PATH" =~ ^/[a-zA-Z0-9_-]+/$ ]] || fail "ожидается BASE_PATH вида /путь/"
+  need_var SUB_PORT
   local p
-  for p in "$PANEL_PORT" "$PANEL_BACKEND_PORT"; do
-    [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( p <= 65535 )) || fail "некорректный порт панели"
+  for p in "$PANEL_PORT" "$PANEL_BACKEND_PORT" "$SUB_PORT"; do
+    [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( p <= 65535 )) || fail "некорректный порт панели или подписки"
     case "$p" in
-      80|443|"${SUB_PORT:-2096}"|"${VLESS_PORT:-443}"|"${SSH_PORT:-22}") fail "конфликт порта панели $p" ;;
+      80|443|"${VLESS_PORT:-443}"|"${SSH_PORT:-22}") fail "конфликт порта панели или подписки $p" ;;
     esac
   done
   [ "$PANEL_PORT" != "$PANEL_BACKEND_PORT" ] || fail "совпадают порты панели"
+  [ "$SUB_PORT" != "$PANEL_PORT" ] && [ "$SUB_PORT" != "$PANEL_BACKEND_PORT" ] || fail "конфликт порта подписки"
+}
+
+panel_config() {
+  need_var DOMAIN
+  panel_ports
+  need_var SUB_PATH
+  need_var BASE_PATH
+  [[ "$DOMAIN" =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]] || fail "некорректный DOMAIN"
+  [[ "$BASE_PATH" =~ ^/[a-zA-Z0-9_-]+/$ ]] || fail "ожидается BASE_PATH вида /путь/"
+  [[ "$SUB_PATH" =~ ^/[a-zA-Z0-9_-]+/$ ]] || fail "ожидается SUB_PATH вида /путь/"
   CERT="/root/cert/$DOMAIN/fullchain.pem"
   KEYF="/root/cert/$DOMAIN/privkey.pem"
   BASE="https://$DOMAIN:$PANEL_BACKEND_PORT${BASE_PATH%/}"

@@ -1,139 +1,109 @@
-# Технические заметки деплоя (проверено на живом сервере)
+# Как устроена установка
 
-Исходная проверенная конфигурация до добавления прокси панели:
-**Ubuntu 26.04, 3x-ui v3.11.0, ядро — форк Xray-core 26.10.21 с hysteria/tuic/masque/tun.**
-Назначение файла: повторная установка (в т.ч. на новом сервере и с нуля) проходит без сюрпризов.
+## SSH и профиль
 
-## Установщик 3x-ui
+`bin/generate-config.sh <имя>` создаёт `private/<имя>/server.env` только при
+отсутствии файла. `./deploy.sh setup <имя>` проверяет профиль без записи.
+Обе команды и `./deploy.sh list` работают локально.
+Перед запуском серверной стадии оркестратор проверяет вход по ключу на новом
+SSH-соединении. Если нужно, он устанавливает публичный ключ через `ssh-copy-id`
+и ставит rsync. Для последующих команд используется общее соединение SSH.
 
-- Официальный `install.sh` умеет полный non-interactive через env:
-  `XUI_NONINTERACTIVE=1`, `XUI_USERNAME`, `XUI_PASSWORD`, `XUI_PANEL_PORT`,
-  `XUI_WEB_BASE_PATH`, `XUI_SSL_MODE=domain|ip|none`, `XUI_DOMAIN`,
-  `XUI_ACME_EMAIL`, `XUI_ACME_HTTP_PORT`, `XUI_ENABLE_FAIL2BAN`.
-- При `XUI_SSL_MODE=domain` установщик сам ставит acme.sh, выпускает LE-сертификат
-  (standalone HTTP-01 на 80/tcp), кладёт его в `/root/cert/<домен>/{fullchain,privkey}.pem`,
-  вешает серт на панель (панель становится **https**) и на подписку, пишет креды в
-  `/etc/x-ui/install-result.env` (600).
-- Стадия 60 запускает установщик каждый раз. При действующем сертификате
-  использует `XUI_SSL_MODE=none` и затем назначает существующие файлы командой
-  `x-ui cert`. Временное условие systemd задерживает старт до настройки localhost.
-  Обычная установка возвращает базу после остановки, включая последние записи.
-  При ошибке стадия пытается вернуть исходные файлы панели. Бинарник не откатывается.
-- Стадия 65 создаёт `routekit-panel.conf` для прокси с проверкой сертификата
-  backend и передачей заголовков WebSocket. Запрос `<BASE_PATH>sponsors`
-  получает пустой список, вложенные пути спонсоров получают 404.
-- `x-ui setup-fail2ban` настраивает панельный jail `3x-ipl` (IP Limit).
+В `/root/routekit-hideout/` попадают скрипты и выбранный `server.env`.
+Для стадий 65, 70 и 99 оркестратор передаёт страницу из профиля или
+публичный шаблон как `scripts/index.html`. В каталог сайта попадает только HTML.
+Серверные скрипты и профиль доступны только root.
 
-## API панели (v3.11)
+## Домен и порты
 
-- База API — `https://<DOMAIN>:<PANEL_BACKEND_PORT><базовый путь>` без последнего слеша. curl использует `--resolve` на 127.0.0.1 и проверяет TLS.
-- **CSRF нужен уже на логин**: сначала `GET /csrf-token` (ставит сессионную куку),
-  затем `POST /login` (JSON `{username,password}`) с кукой + заголовком `X-CSRF-Token`.
-  Без токена логин молча отвечает `403` с пустым телом.
-- После логина взять свежий `/csrf-token` для авторизованной сессии — все unsafe-POST
-  идут с `X-CSRF-Token`. (Альтернатива: Bearer-токен из Settings → Security → API Token,
-  он CSRF- exempt; токен печатается установщиком в `install-result.env`.)
-- Схема в `inbounds/add` — вложенный JSON (строковая форма — легаси).
-- Клиенты — first-class сущности: `POST /panel/api/clients/add` c
-  `{client:{email,enable,totalGB,expiryTime,limitIp,flow?}, inboundIds:[...]}`.
-  Секреты (uuid для vless, password/auth для hy2) **генерирует панель**.
-  Один клиент живёт сразу в нескольких инбаундах. Управление: `/clients/list`,
-  `/clients/update/{email}`, `/clients/del/{email}`, трафик — `/clients/traffic/{email}`.
-- Ссылки клиента: `GET /panel/api/clients/subLinks/<subId>`. Панель подставляет хост
-  `localhost` (таблица `nodes` пуста, shareAddrStrategy=node) — мы чиним хост на домен
-  регэкспом `s|@[^:/?]*:|@<домен>:|`.
+Для полного запуска нужен `DOMAIN`. Стадия 00 проверяет A-запись с сервера.
+Если `SERVER_HOST` задан IPv4-адресом, он должен совпадать с первым полученным
+адресом. Для имени хоста или SSH-псевдонима проверь соответствие самостоятельно.
 
-## Схема Hysteria2-инбаунда (главная грабля)
+| Назначение | Порт по умолчанию | Кто принимает соединение |
+|---|---|---|
+| SSH | 22/TCP | sshd |
+| Выпуск и продление сертификата | 80/TCP | acme.sh на время проверки |
+| VLESS + Reality и HTTPS сайта | 443/TCP | Xray |
+| Hysteria2 и HTTP/3 сайта | 443/UDP | Xray |
+| Панель | `PANEL_PORT`/TCP | nginx |
+| Внутренний HTTPS панели | `PANEL_BACKEND_PORT` (2053/TCP) | 3x-ui на 127.0.0.1 |
+| Подписка | `SUB_PORT`/TCP | 3x-ui |
+| WireGuard | 51820/UDP | wg0 |
+| AmneziaWG | 51821/UDP | awg0 |
 
-Протокол называется **`hysteria`**, не `hysteria2` (валидатор: `vmess vless trojan
-shadowsocks wireguard hysteria http mixed tunnel tun mtproto amneziawg tuic masque`).
-Версия 2 задаётся дважды — в settings и в транспорте:
+## Панель и подписка
 
-```json
-{
-  "port": 443, "protocol": "hysteria",
-  "settings": {"version": 2},
-  "streamSettings": {
-    "network": "hysteria",
-    "security": "tls",
-    "hysteriaSettings": {
-      "version": 2, "auth": "<случайный серверный пароль>", "udpIdleTimeout": 60,
-      "masquerade": {"type": "proxy", "url": "unix:///run/routekit-hy2.sock", "rewriteHost": false}
-    },
-    "tlsSettings": {"certificates": [{"certificateFile": "...", "keyFile": "..."}]}
-  }
-}
-```
+Стадия 05 сохраняет установленную сборку панели и Xray вместе с автономным
+снимком SQLite. После загрузки проверяются состав, контрольные суммы и
+целостность базы. Стадия 60 **каждый раз переустанавливает**
+3x-ui через [установщик проекта](https://github.com/MHSanaei/3x-ui).
+Она останавливает панель, сохраняет последние изменения базы и возвращает
+их после установки, кроме режима `all --fresh`. При ошибке обновления
+скрипт пытается вернуть сборку 3x-ui, Xray, базу, CLI и файлы служб.
+В `all` копия хранится до успешного завершения стадии 70.
+[Как работают откат и восстановление](MAINTENANCE.md#бэкапы).
 
-Без `network:"hysteria"` + `hysteriaSettings` ядро падает в цикл:
-`proxy/hysteria: not hysteria transport` (exit 23). Порт UDP ядро выбирает само по транспорту.
+Для действующего сертификата стадия 60 использует существующие файлы.
+Иначе установщик запрашивает сертификат для `DOMAIN` через HTTP-01.
+Hideout оставляет контактный email для ACME пустым.
+Служба `routekit-cert.path` отслеживает обновление файлов и запускает проверку
+и перезагрузку конфигурации nginx.
 
-Встроенный прокси Xray передаёт обычные HTTP/3-запросы в nginx через
-Unix-сокет с исходным заголовком Host. TLS для HTTP/3 завершается в Xray.
-Стадия 70 проверяет содержимое страницы через сокет до смены настроек панели.
-Режим `file` и прежний внешний URL заменяются при обновлении инбаунда.
-В этом виртуальном сервере nginx сжатие отключено, чтобы автоматическая
-распаковка в прокси оставляла одинаковыми ETag и Content-Length для обоих путей.
+Стадия 65 настраивает прокси в `/etc/nginx/conf.d/routekit-panel.conf`.
+nginx проверяет сертификат внутреннего сервера, передаёт заголовки WebSocket
+и обслуживает панель только под `BASE_PATH`. Для запроса списка спонсоров
+прокси возвращает пустой список. Пункт меню остаётся в интерфейсе.
 
-## VLESS + Reality
+Стадия 70 работает с локальным HTTPS API 3x-ui. Она находит инбаунды по именам
+`vless-reality` и `hysteria2`, а первого клиента по `FIRST_CLIENT_NAME`.
+При повторном запуске существующие ключи и идентификаторы сохраняются.
+Для подписки стадия записывает `SUB_PORT`, `SUB_PATH` и пути файлов
+сертификата в SQLite. При изменениях перезапускает панель.
+[Смена адреса подписки](MAINTENANCE.md#адрес-подписки) требует обновить URL у клиентов.
 
-- Ключи x25519 генерим своим бинарником: `/usr/local/x-ui/bin/xray-linux-* x25519`.
-  **Форк печатает** `PrivateKey: ...` и `Password (PublicKey): ...` — парсить по этим
-  префиксам (ванильный xray писал `Private key:`/`Public key:`).
-- В `realitySettings` вложенный объект `settings:{publicKey, fingerprint, spiderX}`
-  панель сохраняет для генерации ссылок — не выкидывать.
-- Для существующего инбаунда стадия 70 читает `GET /panel/api/inbounds/get/<id>`,
-  меняет настройки сайта и вызывает `POST /panel/api/inbounds/update/<id>` только при отличиях.
-  Обрабатываются локальные инбаунды с именами `vless-reality` и `hysteria2`.
-- В `realitySettings` задаём `serverNames: [DOMAIN]`, `type: "unix"`,
-  `dest: "/run/routekit-reality.sock"` и `xver: 0`. Reality принимает путь к сокету,
-  а HTTP-прокси Hysteria2 принимает URL с префиксом `unix://`.
-  nginx завершает TLS от Reality и принимает обычный HTTP от Hysteria2 на отдельном
-  сокете. Оба слушателя описаны в `/etc/nginx/conf.d/routekit.conf`.
-- Проверка после применения — HTTPS с проверкой сертификата и сравнением ответа
-  с `scripts/index.html`. Для отдельной проверки Hysteria2 снаружи используй
-  `curl --http3-only -fsS "https://$DOMAIN/" | cmp - scripts/index.html` с curl, поддерживающим HTTP/3.
+## Сайт
 
-## Инфраструктурные грабли
+При обычном открытии домена оба транспорта направляют запросы в один виртуальный
+сервер nginx из `/etc/nginx/conf.d/routekit.conf`.
 
-| Грабли | Решение в репе |
-|---|---|
-| `ufw limit 22/tcp` рвёт частые ssh-подключения (kex reset) | ControlMaster-мультиплексирование в `deploy.sh` и `bin/lib-local.sh` |
-| хостер выдаёт только пароль, ключей нет | `ensure_key_auth` в `deploy.sh`: `ssh-copy-id` по SSH_PUBKEY (один ввод пароля, мастер-сессия живёт 10m), затем контрольный вход `BatchMode=yes`; после стадии 90 — проверка свежим соединением мимо ControlMaster |
-| fail2ban 1.1: экшен называется `nftables-multiport` (ед. число) | `jail.local` в стадии 40 |
-| Ubuntu без /var/log/auth.log | `backend = systemd` в jail |
-| macOS rsync не знает `--chmod=Du=...` | права отдельным `ssh chmod -R go-rwx` |
-| macOS bash 3.2 | без mapfile/ассоц. массивов/`${var,,}` |
-| Инлайн-комментарии в server.env ломают `source` | собственный парсер (обрезает `#...`, тримит) |
-| Свежие Ubuntu (26.04) не в списке версий | числовое сравнение >= 20.04 |
-| Порты заняты нашими же x-ui/xray при повторном прогоне | preflight различает свои процессы |
-| acme слушает 80/tcp только в момент продления | ufw правило есть, слушателя в checks не требуем |
-| `50-cloud-init.conf` (PasswordAuthentication yes) перебивает наш drop-in: sshd применяет ПЕРВОЕ значение, Include — первая строка sshd_config, drop-ins читаются лексически | файл называется `00-vpn-hardening.conf` (раньше всех), после reload стадия 90 фейлится, если `sshd -T` не показывает `passwordauthentication no` |
-| chrony Ubuntu 26.04: пулы с `nts prefer` — источники ОБЯЗАТЕЛЬНЫЕ; NTS-KE (TCP/4465) режется провайдером → "no required source in selectable sources", часы не синхронизируются вообще | стадия 10 перезаписывает `ubuntu-ntp-pools.sources` без nts/prefer + фолбэк-серверы по IPv4 (`vpn-fallback.sources`) |
-| провайдер переиспользует IP: в known_hosts остаётся ключ прошлого владельца (HOST IDENTIFICATION HAS CHANGED) | `ssh-keygen -R <ip>` перед первым коннектом |
-| на выданном по паролю сервере ключей нет | `ensure_key_auth` в deploy.sh: `ssh-copy-id` (один ввод пароля) → дальше только ключ (см. выше) |
-| SSH может ответить до фактической перезагрузки после стадии 10 | При наличии `/run/reboot-required` оркестратор запрашивает одну перезагрузку, затем через новые SSH-соединения проверяет смену `boot_id` и состояние systemd (`running` или `degraded`). По таймауту в 5 минут останавливается. |
-| установщик 3x-ui калечит аккаунт acme.sh: `invalid account URL .../acme/chall/...`, доменная папка исчезает, CSR `asn1: sequence truncated` → серта в `/root/cert/<домен>/` нет, стадия 60 FAIL | `rm -rf ~/.acme.sh/<домен>_ecc ~/.acme.sh/ca/acme-v02.api.letsencrypt.org` → `acme.sh --register-account -m admin@<домен> --server letsencrypt` → `--issue --standalone -d <домен> --keylength ec-256` → `--install-cert` в `/root/cert/<домен>/{fullchain,privkey}.pem` → `x-ui setting -webCert/-webCertKey` + restart (SSL панели). Дальше стадия 60 проходит как есть |
-| образ провайдера без `Include sshd_config.d` в sshd_config (PasswordAuthentication yes захардкожен в теле) → drop-ins не читаются вообще | стадия 90 сама вставляет Include ПЕРВОЙ строкой (бэкап `/etc/ssh/sshd_config.bak-vpn`); если нет — `sed -i '1i Include /etc/ssh/sshd_config.d/*.conf'` |
-| WireGuard на образе с AppArmor-профилем `wg-quick`: вызов `ufw` из `PostUp` в `wg0.conf` падает с `Permission denied`, юнит не стартует | правила WireGuard живут в стадии 50 (ufw), а не в `wg0.conf`: `ufw allow <WG_PORT>/udp`, `ufw route allow in on wg0 out on <wan>`, NAT — блок в `/etc/ufw/before.rules` |
-| `ufw reset`, `ufw enable` и `systemctl restart ufw` НЕ чистят таблицу nat (MANAGE_BUILTINS=no): `MASQUERADE` из `before.rules` дописывается при каждом включении; сырые правила `iptables` во встроенных цепочках переживают reset | стадия 50 перед `enable` сносит свои старые копии MASQUERADE (находит по метке `-m comment --comment vpn-wg`); дубль после ручного `ufw reload` безвреден, следующий прогон стадии 50 его убирает. Правил вне ufw не оставлять |
-| `install /dev/stdin <файл>` падает с `No such file or directory`, если файл назначения уже существует — то есть только на повторном прогоне | ключи WireGuard пишутся через `umask 077` + перенаправление, приватный — через временный файл и `mv` (стадия 75) |
-| Порт может выглядеть свободным, хотя его держит другой wg-интерфейс: ядро разрешает двум wg делить порт (SO_REUSEADDR), а wg без пиров не открывает сокет и в `ss` не виден | «свой» слушатель в стадиях 00 и 75 — только `wg0` с тем же ListenPort; иначе порт считается занятым |
-| `VPN_SERVER=<имя> ./deploy.sh <стадия>` или `VPN_SERVER=<имя> bin/<утилита>` | `bin/lib-profile.sh` выбирает `private/<имя>/server.env` |
+| Входящий запрос | Сокет nginx | Где завершается TLS |
+|---|---|---|
+| HTTPS через Reality | `/run/routekit-reality.sock` | nginx |
+| HTTP/3 через Hysteria2 | `/run/routekit-hy2.sock` | Xray |
 
-## Идемпотентность
+Стадия 65 устанавливает `/var/www/routekit/index.html` и сравнивает содержимое
+обоих ответов с переданным файлом. После применения инбаундов стадия 70
+проверяет HTTPS через TCP-порт Reality. Стадия 99 повторяет эти проверки
+локально на сервере. [Внешняя проверка](MAINTENANCE.md#проверка-сайта)
+нужна для диагностики DNS и доступности портов из интернета.
 
-Все стадии можно гонять повторно (`./deploy.sh all`):
-- 10–50: конфиги перезаписываются тем же содержимым;
-- 60: установленная панель не переустанавливается, settings повторно применяются;
-- 70: существующие инбаунды/клиенты не дублируются (поиск по remark/email);
-- 90: drop-in sshd перезаписывается, `sshd -t` до reload;
-- порядок фиксирован: фаервол до установки (80/tcp нужен ACME), ssh-harden последним
-  (deploy.sh после него проверяет живость SSH).
+## Сеть и туннели
 
-## Пути на сервере
+Стадия 50 сбрасывает UFW и создаёт правила для SSH, ACME, VPN, панели и
+подписки. Она настраивает маршрутизацию и NAT WireGuard и восстанавливает
+правила уже установленного AmneziaWG. При повторном запуске удаляет старые
+правила NAT с меткой `vpn-wg`.
 
-- Панель/ядро: `/usr/local/x-ui/`, CLI: `/usr/bin/x-ui`, БД: `/etc/x-ui/x-ui.db` (sqlite)
-- Кониг ядра: `/usr/local/x-ui/bin/config.json`, логи: `/var/log/x-ui`
-- Серты: `/root/cert/<домен>/`, acme.sh: `/root/.acme.sh/` (cron-продление)
-- Наши скрипты: `/root/routekit-hideout/` (600, root-only)
+Стадия 75 включает IPv4 forwarding, создаёт ключи WireGuard и настраивает
+`wg-quick@wg0`. В клиентских конфигурациях используется `DOMAIN`.
+Стадия 76 входит в каждый полный запуск. Она использует IPv4 forwarding,
+включённый стадией 75. Наличие `/dev/net/tun` проверяется на стадии 00.
+При отдельной установке AmneziaWG без `DOMAIN` адресом служит `SERVER_HOST`.
+
+Стадии 75 и 76 применяют списки `WG_CLIENTS` и `AWG_CLIENTS`, затем
+`deploy.sh` скачивает конфиги клиентов профиля. В WireGuard активные клиенты
+описаны в `/etc/wireguard/wg0.conf`, а ключи хранятся в `/etc/wireguard/`.
+AmneziaWG хранит параметры и ключи в `/etc/routekit-awg/state.json`.
+Локальные `setup`, `all` и `76` проверяют [параметры обфускации](CLIENTS.md#обфускация-awg-31)
+до SSH. Только стадия 76 передаёт необязательный [awg-profiles.ini](CLIENTS.md#профили-awg)
+из выбранного профиля в каталог деплоя с правами 600. Если локальный файл
+отсутствует, оркестратор убирает его предыдущую копию из каталога деплоя.
+Стадия повторяет проверку, применяет параметры интерфейса через `awg addconf`
+и меняет MTU через `ip link`. При ошибке применения или записи состояния
+скрипт пытается вернуть прежние настройки и список клиентов.
+Исходные параметры установки и настройки для последующего экспорта сохраняются
+в `state.json`. Для резервной копии локального профиля сохрани оба файла
+`server.env` и `awg-profiles.ini`, если он есть.
+Команды `add` и `remove` обновляют работающий интерфейс и сохранённую
+конфигурацию без перезапуска туннеля.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Persistent AWG peers. Only export writes private material to stdout."""
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,13 @@ import sys
 import time
 from ipaddress import IPv4Network
 from pathlib import Path
+
+if __package__:
+    from . import awg_params
+    from . import peers as clients
+else:
+    import awg_params
+    import peers as clients
 
 ROOT = Path('/etc/routekit-awg')
 STATE = ROOT / 'state.json'
@@ -44,11 +52,12 @@ def initialize(host, port, subnet):
             if dst != 'default' and net.overlaps(IPv4Network(dst)):
                 sys.exit('AWG_SUBNET пересекается с существующим маршрутом')
         headers = secrets.SystemRandom().sample(range(100, 4000), 4)
-        params = ['S%d = 16' % i for i in range(1, 5)]
-        params += [f'H{i} = {h*1000000}-{h*1000000+999999}' for i, h in enumerate(headers, 1)]
-        params += ['HeaderProtectionKey = ' + awg('genkey'), 'RandomTrailers = 1',
-                   'ContentPaddingAddition = 0-64']
-        state = dict(server=keypair(), port=port, net=subnet, peers={}, params='\n'.join(params))
+        params = awg_params.SHARED_DEFAULTS.copy()
+        params.update({f'H{i}': f'{h*1000000}-{h*1000000+999999}' for i, h in enumerate(headers, 1)})
+        params['HeaderProtectionKey'] = awg('genkey')
+        state = dict(server=keypair(), port=port, net=subnet, peers={},
+                     params=awg_params.render(params), server_options=awg_params.TIMERS,
+                     client_defaults=awg_params.CLIENT_DEFAULTS)
     state['host'] = host
     save(state)
 
@@ -59,15 +68,61 @@ def save(state):
     tmp.replace(STATE)
 
 
-def allocate(net, peers):
-    used = {peer['ip'] for peer in peers.values()}
-    for ip in net.hosts():
-        if ip != net[1] and str(ip) not in used:
-            return str(ip)
-    sys.exit('В AWG_SUBNET нет свободных адресов')
+def fields(text):
+    return dict(line.split(' = ', 1) for line in text.splitlines())
+
+
+def server_config(state):
+    options = state.get('server_options', {}).copy()
+    mtu = options.pop('MTU', '1280')
+    return awg_params.merge(fields(state['params']), options), mtu
+
+
+def apply_server(new, old):
+    params, mtu = new
+    previous, old_mtu = old
+    if params != previous:
+        # addconf leaves omitted settings intact. Explicitly clear removed overrides.
+        patch = params.copy()
+        for key in previous.keys() - params.keys():
+            patch[key] = 'off' if key in awg_params.SIGNATURES else '0'
+        awg('addconf', 'awg0', '/dev/stdin', data=f'[Interface]\n{awg_params.render(patch)}\n')
+    if mtu != old_mtu:
+        subprocess.check_call(['ip', 'link', 'set', 'awg0', 'mtu', mtu])
+
+
+def configure(state, profile, *names):
+    settings = awg_params.read_profile(profile)
+    before = server_config(state)
+    previous = state['params']
+    # Preserve the initial random headers and key across profile changes.
+    original = state.get('original_params', previous)
+    state['params'] = awg_params.render({**fields(original), **settings.shared})
+    if state['params'] != original:
+        state['original_params'] = original
+    else:
+        state.pop('original_params', None)
+    state['server_options'] = settings.server
+    state['client_defaults'] = settings.defaults
+    state['client_overrides'] = settings.clients
+    state.pop('client_params', None)
+    after = server_config(state)
+
+    def persist(updated):
+        try:
+            apply_server(after, before)
+            save(updated)
+        except Exception:
+            apply_server(before, after)
+            raise
+
+    clients.manage(state, 'defaults', names, 'awg0', awg, keypair, export, persist)
+    if previous != state['params']:
+        print('Общие параметры AWG изменены. Обнови конфиги на устройствах.', file=sys.stderr)
 
 
 def start(state, net):
+    params, mtu = server_config(state)
     for _ in range(100):
         if subprocess.run([AWG, 'show', 'awg0', 'public-key'],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
@@ -76,31 +131,39 @@ def start(state, net):
     conf = f"""[Interface]
 PrivateKey = {state['server']['private']}
 ListenPort = {state['port']}
-{state['params']}
+{awg_params.render(params)}
 """
     for peer in state['peers'].values():
         conf += f"\n[Peer]\nPublicKey = {peer['public']}\nAllowedIPs = {peer['ip']}/32\n"
     awg('setconf', 'awg0', '/dev/stdin', data=conf)
     subprocess.check_call(['ip', 'addr', 'replace', f'{net[1]}/{net.prefixlen}', 'dev', 'awg0'])
-    subprocess.check_call(['ip', 'link', 'set', 'awg0', 'mtu', '1280', 'up'])
+    subprocess.check_call(['ip', 'link', 'set', 'awg0', 'mtu', mtu, 'up'])
 
 
-def export(state, peer):
+def export(state, name):
+    peer = state['peers'][name]
+    defaults = state.get('client_defaults')
+    if defaults is None:
+        # Pre-profile state stored only the junk and signature lines.
+        defaults = dict(DNS='1.1.1.1', MTU='1280', Jc='5', Jmin='40', Jmax='900',
+                        AllowedIPs='0.0.0.0/0', PersistentKeepalive='25')
+        defaults.update(fields(state.get('client_params', '')))
+    overrides = state.get('client_overrides', {}).get(name, {})
+    interface, routes = awg_params.client_config(fields(state['params']), defaults, overrides)
+    if interface.get('I1') == 'auto':
+        # Stable length per peer. AWG generates fresh random bytes at each handshake.
+        digest = hashlib.sha256(peer['public'].encode('ascii')).digest()
+        length = 384 + int.from_bytes(digest[:4], 'big') % (1200 - 384 + 1)
+        interface['I1'] = f'<r {length}>'
     print(f"""[Interface]
 PrivateKey = {peer['private']}
 Address = {peer['ip']}/32
-DNS = 1.1.1.1
-MTU = 1280
-Jc = 5
-Jmin = 40
-Jmax = 900
-{state['params']}
+{awg_params.render(interface)}
 
 [Peer]
 PublicKey = {state['server']['public']}
 Endpoint = {state['host']}:{state['port']}
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25""")
+{awg_params.render(routes)}""")
 
 
 def main(action, *args):
@@ -113,53 +176,15 @@ def main(action, *args):
         if not STATE.exists():
             sys.exit('Сначала выполни стадию 76')
         state = json.loads(STATE.read_text())
-        peers = state['peers']
         net = IPv4Network(state['net'])
         if action == 'start':
             return start(state, net)
+        if action == 'configure':
+            return configure(state, *args)
         if action == 'network':
             print(state['port'], net)
             return
-        if action == 'status':
-            times = dict(line.split() for line in awg('show', 'awg0', 'latest-handshakes').splitlines())
-            print('Клиент  IP  Последнее рукопожатие (UTC)')
-            for name, peer in peers.items():
-                timestamp = int(times.get(peer['public'], 0))
-                last = time.strftime('%F %T', time.gmtime(timestamp)) if timestamp else '—'
-                print(name, peer['ip'], last)
-            return
-        if action == 'list':
-            for name, peer in peers.items():
-                print(name, peer['ip'])
-            return
-        if len(args) != 1 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,62}', args[0]):
-            sys.exit('Недопустимое имя клиента AWG')
-        name = args[0]
-        if action == 'add':
-            new = name not in peers
-            if new:
-                if name.lower() in {n.lower() for n in peers}:
-                    sys.exit('Имя уже используется с другим регистром')
-                peers[name] = dict(ip=allocate(net, peers), **keypair())
-            peer = peers[name]
-            awg('set', 'awg0', 'peer', peer['public'], 'allowed-ips', peer['ip'] + '/32')
-            try:
-                save(state)
-            except OSError:
-                if new:
-                    awg('set', 'awg0', 'peer', peer['public'], 'remove')
-                raise
-            print(name, peer['ip'])
-        elif name not in peers:
-            sys.exit('Нет такого клиента AWG')
-        elif action == 'remove':
-            peer = peers.pop(name)
-            awg('set', 'awg0', 'peer', peer['public'], 'remove')
-            save(state)
-        elif action == 'export':
-            export(state, peers[name])
-        else:
-            sys.exit('Неизвестная команда AWG')
+        clients.manage(state, action, args, 'awg0', awg, keypair, export, save)
 
 
 if __name__ == '__main__':

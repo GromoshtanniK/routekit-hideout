@@ -5,9 +5,9 @@
 
 stage "Фаервол (UFW)"
 
-need_var PANEL_PORT
+. "$SELF_DIR/panel.sh"
+panel_ports
 SSH_PORT="${SSH_PORT:-22}"
-SUB_PORT="${SUB_PORT:-2096}"
 VLESS_PORT="${VLESS_PORT:-443}"
 HY2_PORT="${HY2_PORT:-443}"
 

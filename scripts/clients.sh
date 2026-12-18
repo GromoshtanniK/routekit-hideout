@@ -8,30 +8,18 @@
 . "$(dirname "$0")/lib.sh"
 
 API() { bash "$SELF_DIR/api.sh" "$@"; }
-DOMAIN_="${DOMAIN:-}"
-SUB_PORT="${SUB_PORT:-2096}"
-
-sub_url() { # subId
-  local sp
-  sp="$(sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='subPath';" 2>/dev/null)"
-  sp="${sp%/}"
-  if [ -n "$DOMAIN_" ] && [ -n "$sp" ]; then
-    echo "https://${DOMAIN_}:${SUB_PORT}${sp}/$1"
-  fi
-  return 0
-}
+. "$SELF_DIR/subscription.sh"
 
 print_links() { # email
-  local sub_id links su
+  local sub_id links
   sub_id="$(API GET /panel/api/clients/list | jq -r --arg e "$1" '.obj[]? | select(.email==$e) | .subId')"
   if [ -z "$sub_id" ] || [ "$sub_id" = "null" ]; then
     warn "у клиента '$1' нет subId (или клиент не найден)"
     return 0
   fi
-  su="$(sub_url "$sub_id")"
-  if [ -n "$su" ]; then info "Подписка: $su"; fi
+  info "Подписка: $(subscription_url "$sub_id")"
   # панель не знает свой публичный адрес (nodes пуст) — подставляем домен
-  links="$(API GET "/panel/api/clients/subLinks/${sub_id}" | jq -r '.obj[]?' | sed "s|@[^:/?]*:|@${DOMAIN_}:|")"
+  links="$(API GET "/panel/api/clients/subLinks/${sub_id}" | jq -r '.obj[]?' | sed "s|@[^:/?]*:|@${DOMAIN}:|")"
   if [ -n "$links" ]; then
     printf '%s\n' "$links" | while IFS= read -r l; do info "Линк:   $l"; done
   fi

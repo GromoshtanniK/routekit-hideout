@@ -8,7 +8,6 @@ stage "Инбаунды и первый клиент"
 . "$SELF_DIR/panel-api.sh"
 VLESS_PORT="${VLESS_PORT:-443}"
 HY2_PORT="${HY2_PORT:-443}"
-SUB_PORT="${SUB_PORT:-2096}"
 . "$SELF_DIR/site.sh"
 [ -f "$CERT" ] && [ -f "$KEYF" ] || fail "сначала стадия 60"
 wait_for_site reality && wait_for_site hy2 || fail "сначала стадия 65"
@@ -100,44 +99,29 @@ else
 fi
 
 # ---------- первый клиент (сразу в обоих инбаундах, секреты генерирует панель) ----------
-if ! api_get '/panel/api/clients/list' | jq -e --arg e "$FIRST_CLIENT_EMAIL" '.obj[]? | select(.email==$e)' | grep -q .; then
-  RESP="$(api_post '/panel/api/clients/add' "$(jq -n --arg e "$FIRST_CLIENT_EMAIL" \
+if ! api_get '/panel/api/clients/list' | jq -e --arg e "$FIRST_CLIENT_NAME" '.obj[]? | select(.email==$e)' | grep -q .; then
+  RESP="$(api_post '/panel/api/clients/add' "$(jq -n --arg e "$FIRST_CLIENT_NAME" \
     --argjson v "$VLESS_ID" --argjson h "$HY2_ID" \
     '{client:{email:$e, enable:true, flow:"xtls-rprx-vision"}, inboundIds:[$v,$h]}')")"
   if ! echo "$RESP" | jq -e '.success == true' > /dev/null; then
     # без flow (на случай строгой валидации для hy2)
-    RESP="$(api_post '/panel/api/clients/add' "$(jq -n --arg e "$FIRST_CLIENT_EMAIL" \
+    RESP="$(api_post '/panel/api/clients/add' "$(jq -n --arg e "$FIRST_CLIENT_NAME" \
       --argjson v "$VLESS_ID" --argjson h "$HY2_ID" \
       '{client:{email:$e, enable:true}, inboundIds:[$v,$h]}')")"
   fi
   must_ok 'clients/add' "$RESP"
-  ok "клиент '$FIRST_CLIENT_EMAIL' добавлен в оба инбаунда"
+  ok "клиент '$FIRST_CLIENT_NAME' добавлен в оба инбаунда"
 else
-  ok "клиент '$FIRST_CLIENT_EMAIL' уже есть"
+  ok "клиент '$FIRST_CLIENT_NAME' уже есть"
 fi
 
-# ---------- TLS и порт для подписки ----------
-# Установщик уже прописывает subCertFile/subKeyFile; сверяем и дополняем при расхождении
-set_sub_setting() { # key value
-  if sqlite3 /etc/x-ui/x-ui.db "UPDATE settings SET value='$2' WHERE key='$1';" 2>/dev/null; then
-    info "sub: $1 = $2"
-  fi
-}
-SUB_CHANGED=0
-if sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='subPath';" 2>/dev/null | grep -q /; then
-  CUR_CERT="$(sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='subCertFile';")"
-  if [ "$CUR_CERT" != "$CERT" ]; then
-    set_sub_setting subCertFile "$CERT"; set_sub_setting subKeyFile "$KEYF"; SUB_CHANGED=1
-  fi
-  CUR_SUB_PORT="$(sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='subPort';")"
-  if [ -n "$CUR_SUB_PORT" ] && [ "$CUR_SUB_PORT" != "$SUB_PORT" ]; then
-    set_sub_setting subPort "$SUB_PORT"; SUB_CHANGED=1
-  fi
-else
-  warn "не нашли настройки подписки в БД — проверь их в панели (Настройки -> Subscription)"
-fi
-if [ "$SUB_CHANGED" = 1 ]; then
-  systemctl restart x-ui && sleep 3 && api_login
+# ---------- Подписка ----------
+. "$SELF_DIR/subscription.sh"
+SUB_CHANGED="$(configure_subscription)" || fail "не удалось настроить подписку"
+if [ "$SUB_CHANGED" != 0 ]; then
+  systemctl restart x-ui
+  wait_panel "$BASE" || fail "панель не запустилась после настройки подписки"
+  api_login
 fi
 
 # Применение настроек Xray после запроса к панели может быть асинхронным.
@@ -150,16 +134,12 @@ fi
 ok "страница https://${DOMAIN}:${VLESS_PORT}/ доступна через Reality"
 
 # ---------- выдача ----------
-SUB_ID="$(api_get '/panel/api/clients/list' | jq -r --arg e "$FIRST_CLIENT_EMAIL" '.obj[]? | select(.email==$e) | .subId')"
+SUB_ID="$(api_get '/panel/api/clients/list' | jq -r --arg e "$FIRST_CLIENT_NAME" '.obj[]? | select(.email==$e) | .subId')"
 echo
 stage "Готово. Подключение клиентов"
 info "Панель:        ${PANEL_URL}/"
 if [ -n "$SUB_ID" ] && [ "$SUB_ID" != "null" ]; then
-  SUB_PATH="$(sqlite3 /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='subPath';" 2>/dev/null)"
-  SUB_PATH="${SUB_PATH%/}"
-  if [ -n "$SUB_PATH" ]; then
-    info "Подписка:      https://${DOMAIN}:${SUB_PORT}${SUB_PATH}/${SUB_ID}"
-  fi
+  info "Подписка:      $(subscription_url "$SUB_ID")"
   # панель не знает свой публичный адрес (nodes пуст) — подставляем домен в хост линков
   LINKS="$(api_get "/panel/api/clients/subLinks/${SUB_ID}" | jq -r '.obj[]?' | sed "s|@[^:/?]*:|@${DOMAIN}:|")"
   if [ -n "$LINKS" ]; then

@@ -5,18 +5,22 @@ cd "$(dirname "$0")/.."
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp"/{bin,scripts,private/test}
+cp scripts/index.html "$tmp/private/test/"
 cp deploy.sh "$tmp/"
-cp bin/lib-profile.sh "$tmp/bin/"
-cp scripts/10-system-update.sh "$tmp/scripts/"
+cp bin/{lib-profile,lib-local,tunnel,wg,awg}.sh "$tmp/bin/"
+cp scripts/10-system-update.sh scripts/awg_params.py "$tmp/scripts/"
 cd "$tmp"
 export PATH="$tmp/bin:$PATH" VPN_SERVER=test
-unset ENV_FILE
 cat >private/test/server.env <<'PROFILE'
 SERVER_HOST=clock.test
 SSH_PORT=2222
 DOMAIN=clock.test
 PANEL_PORT=31234
+PANEL_USER=sample
+PANEL_PASS=sample
 BASE_PATH=/abc123/
+SUB_PORT=31235
+SUB_PATH=/subscription/
 PROFILE
 
 cat >bin/ssh <<'MOCK'
@@ -27,6 +31,9 @@ echo "$cmd" >>trace
 old=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 new=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
 case "$cmd" in
+  */wg.py\ export\ *|*/awg.py\ export\ *)
+    cmd="${!#}"
+    printf '[Interface]\nPrivateKey = %s\n[Peer]\nPublicKey = test\nEndpoint = example.org:1234\n' "${cmd##* }" ;;
   *scripts/05-panel-backup.sh) echo empty ;;
   *scripts/10-system-update.sh) if [ "$scenario" = update_failed ]; then exit 7; fi ;;
   'test -e /run/reboot-required')
@@ -62,6 +69,23 @@ assert_ready() {
   grep -qx ready trace
 }
 
+assert_tunnels() {
+  local proto
+  for proto in wg awg; do
+    grep -qx 'PrivateKey = main' "private/test/$proto/main.conf"
+    [ "$(find "private/test/$proto/main.conf" -perm 0600)" = "private/test/$proto/main.conf" ]
+    [ "$(find "private/test/$proto" -type d -perm 0700)" = "private/test/$proto" ]
+  done
+  awk '
+    /scripts\/75-wireguard[.]sh/ { wg = NR }
+    /\/wg[.]py export main/ { saved_wg = NR }
+    /scripts\/76-amneziawg[.]sh/ { awg = NR; count++ }
+    /awg[.]py export main/ { saved = NR }
+    /scripts\/99-checks[.]sh/ { checks = NR }
+    END { exit !(count == 1 && wg > 0 && wg < saved_wg && saved_wg < awg && awg < saved && saved < checks) }
+  ' trace || { echo 'Стадия 76 должна запускаться один раз после 75 и до 99' >&2; exit 1; }
+}
+
 for stage in 10 10-system-update; do
   run required "$stage"
   assert_ready
@@ -69,11 +93,13 @@ for stage in 10 10-system-update; do
 done
 run disconnect all --fresh
 assert_ready
+assert_tunnels
 awk '/^ready$/ {up=1} /scripts\/20-/ {if (!up) exit 1; next_stage++} END {if (next_stage!=1) exit 1}' trace
 [ "$(grep -c 'scripts/05-' trace)" = 1 ]
 [ "$(grep -c 'scripts/10-' trace)" = 1 ]
 grep -q '60-install-3xui.sh fresh empty' trace
 run none all
+assert_tunnels
 grep -q 'scripts/20-' trace
 if grep -q 'systemctl.*reboot' trace; then exit 1; fi
 for problem in update_failed check_failed invalid refused stale; do

@@ -8,7 +8,8 @@ if [ -f /etc/default/x-ui ] && grep -Eq '^[[:space:]]*(export +)?XUI_DB_(TYPE|DS
 fi
 [ ! -e "$dir.routekit-old" ] || fail "незавершённая установка: проверь $dir.routekit-old"
 if [ ! -e "$dir/x-ui.db" ]; then
-  [ ! -e "$dir/node_token_key.json" ] && [ ! -e "$dir/x-ui.db-wal" ] || fail "есть данные панели без базы"
+  [ ! -e /usr/local/x-ui/x-ui ] && [ ! -e "$dir/node_token_key.json" ] &&
+    [ ! -e "$dir/x-ui.db-wal" ] || fail "есть файлы панели без базы"
   echo empty
   exit 0
 fi
@@ -27,11 +28,10 @@ sqlite3 -bail -readonly x-ui.db 'SELECT key, value FROM settings LIMIT 0;
   SELECT id FROM users LIMIT 0;
   SELECT id FROM inbounds LIMIT 0;
   SELECT id FROM clients LIMIT 0;' || fail "неполная база 3x-ui"
-files=(x-ui.db)
 if [ -e "$dir/node_token_key.json" ]; then
   [ -s "$dir/node_token_key.json" ] || fail "пустой ключ токенов нод"
   cp "$dir/node_token_key.json" .
-  files+=(node_token_key.json)
 fi
-sha256sum "${files[@]}" >SHA256SUMS
-tar czf - SHA256SUMS "${files[@]}"
+if [ -f "$dir/install-result.env" ]; then cp "$dir/install-result.env" .; fi
+need_var DOMAIN
+python3 "$SELF_DIR/panel_archive.py" pack "$DOMAIN"

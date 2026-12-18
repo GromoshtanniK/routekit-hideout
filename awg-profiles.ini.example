@@ -1,0 +1,35 @@
+# Необязательные настройки private/<имя>/awg-profiles.ini.
+# Убери # у нужных секций и строк. Имена клиентов чувствительны к регистру.
+# Для проверки выполни VPN_SERVER=<имя> bin/awg.sh preview phone.
+
+# [server] меняет только awg0. S1…S4, H1…H4, RandomTrailers и
+# HeaderProtectionKey всегда общие, задавай их в server.env.
+[server]
+# MTU = 1280
+# ContentPaddingAddition = 16-128
+# RekeyAfterTime = 105-120
+# RekeyTimeout = 4-7
+# RejectAfterTime = 165-180
+# KeepaliveTimeout = 8-14
+# MaxHandshakeAttempts = 16-20
+# DisableCookies = 0
+
+# Именованный профиль дополняет клиентские настройки из server.env.
+# [profile mobile]
+# MTU = 1280
+# Jc = 6
+# Jmin = 24
+# Jmax = 72
+# PersistentKeepalive = 22-30
+
+# Секция клиента меняет только его конфиг. Для создания самого клиента
+# добавь имя в AWG_CLIENTS или выполни bin/awg.sh add phone.
+# [client phone]
+# Profile = mobile
+# DNS = 1.1.1.1, 9.9.9.9
+# AllowedIPs = 0.0.0.0/0
+# I1 = off
+
+# [client tablet]
+# Profile = mobile
+# PersistentKeepalive = 25
